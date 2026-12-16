@@ -242,40 +242,26 @@ function applyFailure(input: FinalizeInput, failure: AttemptFailure): void {
 }
 
 function rotateGatewayOnFailure(input: FinalizeInput, failure: AttemptFailure): void {
-  const { gateway, outcome } = input
+  const { gateway, outcome, quotaFailover: qf } = input
   if (!gateway || outcome.aborted) return
-  const qf = input.quotaFailover
   const resetMs = parseResetDurationMs(input.rawErrText) ?? parseResetDurationMs(failure.message)
   const serverResetTime = qf?.resetTime ?? (resetMs && resetMs > 0 ? new Date(Date.now() + resetMs).toISOString() : undefined)
-  const authBad =
-    failure.code === Err.AUTH ||
-    looksLikeGatewayAuthError(input.rawErrText) ||
-    looksLikeGatewayAuthError(failure.message)
-  if (authBad) {
+  if (failure.code === Err.AUTH || looksLikeGatewayAuthError(input.rawErrText) || looksLikeGatewayAuthError(failure.message)) {
     gateway.markAuthInvalid(failure.message || input.rawErrText || 'Gateway authentication failed')
     return
   }
   const combinedErr = `${input.rawErrText} ${failure.message}`
   const unrecog = parseModelNotRecognized(input.rawErrText) ?? parseModelNotRecognized(failure.message)
-  const isPermanentModelUnsupported =
-    unrecog !== null
-    || /\bmodel_not_found\b|model\s+["'`][^"'`]+["'`]\s+(?:not found|does not exist|is not supported)|unsupported model|unknown model/i.test(combinedErr)
-  if (isPermanentModelUnsupported) {
+  if (unrecog !== null || /\bmodel_not_found\b|model\s+["'`][^"'`]+["'`]\s+(?:not found|does not exist|is not supported)|unsupported model|unknown model/i.test(combinedErr)) {
     gateway.recordModelUnsupported(unrecog ?? input.activeModel)
     return
   }
-  const transientBurst = !qf && isTransientBurstRateLimit(input.rawErrText)
-  const isTransientChannelUnavailable = /no available channel for model/i.test(combinedErr)
   const isQuotaOrRateLimit =
-    isTransientChannelUnavailable ||
-    looksLikeHardRateLimit(input.rawErrText) ||
-    looksLikeHardRateLimit(failure.message) ||
-    looksLikePrepaidBalanceEmpty(input.rawErrText) ||
-    looksLikePrepaidBalanceEmpty(failure.message) ||
-    failure.code === Err.RATE_LIMIT ||
-    failure.code === Err.QUOTA ||
-    Boolean(qf)
-  if (!qf?.cooledInLive && !transientBurst && isQuotaOrRateLimit) {
+    /no available channel for model/i.test(combinedErr) ||
+    looksLikeHardRateLimit(input.rawErrText) || looksLikeHardRateLimit(failure.message) ||
+    looksLikePrepaidBalanceEmpty(input.rawErrText) || looksLikePrepaidBalanceEmpty(failure.message) ||
+    failure.code === Err.RATE_LIMIT || failure.code === Err.QUOTA || Boolean(qf)
+  if (!qf?.cooledInLive && !(!qf && isTransientBurstRateLimit(input.rawErrText)) && isQuotaOrRateLimit) {
     gateway.recordFailure(failure.message || input.rawErrText, serverResetTime)
   }
 }
