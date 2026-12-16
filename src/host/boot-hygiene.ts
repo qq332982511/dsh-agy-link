@@ -118,7 +118,7 @@ export function runBootHygiene(services: HostServices): void {
       purgeStaleIsolatedKeychain(acc.dir)
       if (ensureIsolatedKeychain(acc.dir)) kcProvisioned++
       const tokenFile = join(acc.dir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
-      let token = readAccountCredential(tokenFile, log)
+      let token = readAccountCredential(tokenFile + '-unified', log) ?? readAccountCredential(tokenFile, log)
       if (!token && process.platform === 'darwin') {
         token = restoreTokenFromMacKeychain(acc.dir, tokenFile, log)
       }

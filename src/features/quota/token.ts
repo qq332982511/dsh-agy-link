@@ -233,6 +233,13 @@ export function quotaTokenFilePath(account: ManagedAccount): string {
   return join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
 }
 
+/** Prefer agy 1.5.31+ unified token file when present on disk. */
+function resolveExistingTokenFile(account: ManagedAccount): string {
+  const legacy = quotaTokenFilePath(account)
+  const unified = legacy + '-unified'
+  return existsSync(unified) ? unified : legacy
+}
+
 /**
  * Read the active token document and normalize it to a flat StoredToken.
  *
@@ -251,17 +258,17 @@ export async function getStoredToken(
   allowKeychainFallback = true,
 ): Promise<StoredToken | null> {
   const disk = (() => {
-    const file = quotaTokenFilePath(account)
-    try {
-      const content = account.systemHome || !account.dir
-        ? (existsSync(file) ? readFileSync(file, 'utf8') : null)
-        : readAccountCredential(file)
-      if (content === null) return null
-      const raw = JSON.parse(content) as Record<string, unknown>
-      const tok = normalizeStoredToken(raw)
-      if (tok && (tok.accessToken || tok.refreshToken)) return tok
-    } catch {
-      // corrupted disk file — treat as absent
+    const legacy = quotaTokenFilePath(account)
+    const isSys = Boolean(account.systemHome || !account.dir)
+    for (const file of [legacy + '-unified', legacy]) {
+      try {
+        const content = isSys ? (existsSync(file) ? readFileSync(file, 'utf8') : null) : readAccountCredential(file)
+        if (content === null) continue
+        const tok = normalizeStoredToken(JSON.parse(content) as Record<string, unknown>)
+        if (tok && (tok.accessToken || tok.refreshToken)) return tok
+      } catch {
+        // corrupted disk file — try next candidate
+      }
     }
     return null
   })()
@@ -334,7 +341,7 @@ export function persistRefreshedToken(
   tokens: RefreshedTokenInput,
   expectedRefreshToken?: string,
 ): void {
-  const file = quotaTokenFilePath(account)
+  const file = resolveExistingTokenFile(account)
   const isPrimary = Boolean(account.systemHome || !account.dir)
   const isWinPrimary = process.platform === 'win32' && isPrimary
   try {
@@ -420,18 +427,13 @@ export function persistRefreshedToken(
         ...(expiryIso ? { expiry: expiryIso } : source.expiry !== undefined ? { expiry: source.expiry } : {}),
       },
       auth_method: typeof existing.auth_method === 'string' ? existing.auth_method : 'consumer',
+      ...(existing.unified === true ? { unified: true } : {}),
       ...(idTokenEmail ? { id_token_email: idTokenEmail } : {}),
     }
     const raw = JSON.stringify(doc)
     writeFileAtomicSync(file, raw, 0o600)
-    try {
-      chmodSync(file, 0o600)
-    } catch {
-      // Windows: mode bits unsupported — best effort
-    }
-    if ((account.dir && !account.systemHome) || isWinPrimary) {
-      saveCredentialBackup(file, raw)
-    }
+    try { chmodSync(file, 0o600) } catch { /* Windows: mode bits unsupported */ }
+    if ((account.dir && !account.systemHome) || isWinPrimary) saveCredentialBackup(file, raw)
   } catch {
     // Best-effort
   }

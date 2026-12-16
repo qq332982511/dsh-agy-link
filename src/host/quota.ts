@@ -324,23 +324,19 @@ export class QuotaService {
    */
   private async cliSlotHoldsAccount(account: ManagedAccount): Promise<boolean> {
     const slot = await this.readSystemKeychainToken()
-    if (slot === null) return false
+    if (slot === null && !(process.platform === 'linux' && account.systemHome)) return false
     const stored = await this.getStoredToken(account, false)
-    if (stored !== null) return sameCredentialGrant(slot, stored)
-    // Native `agy` sign-in on Linux/macOS stores credentials ONLY in the OS
-    // keyring with no `~/.gemini/antigravity-cli/antigravity-oauth-token` file
-    // on disk (issue #143 `branch: "stored-null"`). For the systemHome primary
-    // account on non-Windows (where secondaries never swap the global slot),
-    // verify the slot does not belong to any sibling isolated account.
-    if (account.systemHome && process.platform !== 'win32') {
-      for (const other of this.pool.getAccounts()) {
-        if (other.id === account.id || !other.dir || other.systemHome) continue
-        const sibling = await this.getStoredToken(other, false)
-        if (sibling !== null && sameCredentialGrant(slot, sibling)) return false
-      }
-      return true
+    if (slot !== null && stored !== null) return sameCredentialGrant(slot, stored)
+    // Native `agy` sign-in on Linux/macOS stores credentials only in the OS
+    // keyring (or headless Linux disk file) with no sibling conflict (#143).
+    const probe = slot ?? stored
+    if (probe === null || !account.systemHome || process.platform === 'win32') return false
+    for (const other of this.pool.getAccounts()) {
+      if (other.id === account.id || !other.dir || other.systemHome) continue
+      const sibling = await this.getStoredToken(other, false)
+      if (sibling !== null && sameCredentialGrant(probe, sibling)) return false
     }
-    return false
+    return true
   }
 
   /** Dedicated account proxy wins, then the global config proxy, then detected system proxy. */

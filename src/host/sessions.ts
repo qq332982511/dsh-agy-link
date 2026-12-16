@@ -16,6 +16,8 @@ export class SessionStore {
   /** Keys deleted by THIS process since the last persist. */
   private readonly removed = new Set<string>();
   private lastMtimeMs = 0;
+  private lastSize = -1;
+  private lastIno = 0;
 
   constructor(private readonly file: string) {
     this.load();
@@ -36,9 +38,20 @@ export class SessionStore {
 
   private updateStatMtime(): void {
     try {
-      this.lastMtimeMs = existsSync(this.file) ? statSync(this.file).mtimeMs : 0
+      if (existsSync(this.file)) {
+        const st = statSync(this.file)
+        this.lastMtimeMs = st.mtimeMs
+        this.lastSize = st.size
+        this.lastIno = st.ino
+      } else {
+        this.lastMtimeMs = 0
+        this.lastSize = -1
+        this.lastIno = 0
+      }
     } catch {
       this.lastMtimeMs = 0
+      this.lastSize = -1
+      this.lastIno = 0
     }
   }
 
@@ -60,10 +73,12 @@ export class SessionStore {
   private reloadIfChanged(): void {
     try {
       if (!existsSync(this.file)) return
-      const mtime = statSync(this.file).mtimeMs
-      if (mtime === this.lastMtimeMs) return
+      const st = statSync(this.file)
+      if (st.mtimeMs === this.lastMtimeMs && st.size === this.lastSize && st.ino === this.lastIno) return
       const onDisk = this.readParsed(this.file)
-      this.lastMtimeMs = mtime
+      this.lastMtimeMs = st.mtimeMs
+      this.lastSize = st.size
+      this.lastIno = st.ino
       if (!onDisk) return
       for (const [k, diskVal] of Object.entries(onDisk)) {
         if (this.removed.has(k) || this.dirty.has(k)) continue
