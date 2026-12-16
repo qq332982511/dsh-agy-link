@@ -10,7 +10,7 @@ const realpathNative = promisify(fsRealpath.native)
 /** Per-file inline cap; larger files are truncated. */
 const INLINE_MAX_BYTES = 256 * 1024
 
-const SENSITIVE_INLINE_RE = /(?:^|[/\\])(?:\.env(?:\.[^/\\]+)?|antigravity-oauth-token|\.primary-credential\.json|id_rsa|id_ed25519)(?:$|[/\\])/i
+const SENSITIVE_INLINE_RE = /(?:^|[/\\])(?:\.env(?:\.[^/\\]+)?|antigravity-oauth-token(?:-unified)?|\.primary-credential\.json|id_rsa|id_ed25519)(?:$|[/\\])/i
 
 /** Truncate a buffer to <= max bytes without splitting a UTF-8 code point. */
 function truncateUtf8(buf: Buffer, max: number): Buffer {
