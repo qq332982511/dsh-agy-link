@@ -432,3 +432,63 @@ test('reauthentication overwrites stale antigravity-oauth-token-unified and crea
   assert.equal(parsed.unified, true)
   assert.equal(parsed.id_token_email, 'u@example.com')
 })
+
+test('OAuth proxy normalization, robust code parsing, id_token email fallback, and redacted failure detail', async () => {
+  const { normalizeProxyUrl, agentForScope, formatFetchError, closeProxyAgents } = await import('../../src/host/net.ts')
+  const { parsePastedCode } = await import('../../src/host/oauth.ts')
+  const { sanitizeAuthDetail } = await import('../../src/host/pool-auth.ts')
+
+  // Proxy normalization: schemeless host:port -> http://, socks5h:// -> socks5://, ProxyAgent accepts socks5://.
+  assert.equal(normalizeProxyUrl('127.0.0.1:7890'), 'http://127.0.0.1:7890')
+  assert.equal(normalizeProxyUrl('socks5h://127.0.0.1:1080'), 'socks5://127.0.0.1:1080')
+  const socksAgent = agentForScope('socks5h://127.0.0.1:1080', 'acc_socks')
+  assert.ok(socksAgent)
+  await closeProxyAgents()
+
+  // formatFetchError surfaces nested cause codes (e.g. ECONNREFUSED).
+  const fetchErr = new TypeError('fetch failed', { cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:7890'), { code: 'ECONNREFUSED' }) })
+  assert.match(formatFetchError(fetchErr), /fetch failed.*ECONNREFUSED/)
+
+  // parsePastedCode handles double-encoded codes, literal +, quotes/linebreaks, and trailing &scope=.
+  assert.deepEqual(
+    parsePastedCode('<http://localhost:51121/oauth-callback?state=s1&code=4%252F0Ab+Cd&scope=https://www.googleapis.com/auth/flexible-api>'),
+    { code: '4/0Ab+Cd', state: 's1' },
+  )
+  assert.deepEqual(
+    parsePastedCode('4%2F0AbCdEf12345&scope=https://www.googleapis.com/auth/flexible-api'),
+    { code: '4/0AbCdEf12345' },
+  )
+
+  // sanitizeAuthDetail strips secrets/tokens/emails while keeping actionable error reason.
+  const redacted = sanitizeAuthDetail(new Error('token endpoint 400: invalid_grant for alice@example.com code 4/0ASecretToken'))
+  assert.ok(redacted?.includes('token endpoint 400: invalid_grant'))
+  assert.ok(!redacted?.includes('alice@example.com'))
+  assert.ok(!redacted?.includes('4/0ASecretToken'))
+
+  // PoolAuthFlow surfaces redacted detail on exchange_failed and falls back to token.email when userinfo returns undefined.
+  const { pool, quota } = fixture()
+  quota.refreshAccountQuota = async () => null
+  const account = pool.createAccountSlot('FallbackEmail')
+  pool.updateAccountQuotas(account.id, {}, 'fallback@example.com')
+
+  const failFlow = new PoolAuthFlow(pool, quota, () => {}, {
+    ...noMachineWrites,
+    openBrowser: async () => false,
+    exchangeCode: async () => { throw new Error('token endpoint 400: invalid_grant — Bad Request') },
+  })
+  await failFlow.begin()
+  const failRes = await failFlow.submitCode('4/1AfSomeCode12345')
+  assert.equal(failRes.code, 'exchange_failed')
+  assert.equal(failRes.detail, 'token endpoint 400: invalid_grant — Bad Request')
+
+  const okFlow = new PoolAuthFlow(pool, quota, () => {}, {
+    ...noMachineWrites,
+    openBrowser: async () => false,
+    exchangeCode: async () => ({ access_token: 'at', refresh_token: 'rt', unified: true, email: 'fallback@example.com' }),
+    fetchUserEmail: async () => undefined,
+  })
+  await okFlow.beginAccount(account.id)
+  const okRes = await okFlow.submitCode('4/1AfSomeCode12345')
+  assert.equal(okRes.ok, true)
+  assert.equal(okRes.code, 'account_activated')
+})

@@ -295,7 +295,7 @@ function renderBrowserOAuthForm(
 		),
 		flowPhase === 'failed' ? h('div', {
 			style: { ...S.muted!, color: 'var(--agy-danger-text)', marginTop: '8px', display: 'flex', alignItems: 'center', gap: '5px', fontWeight: 600 },
-		}, uiIcon('alert', 12, 'var(--agy-danger-text)'), auth.safeMessage(poolAuth?.code)) : null,
+		}, uiIcon('alert', 12, 'var(--agy-danger-text)'), auth.safeMessage(poolAuth?.code, poolAuth?.detail)) : null,
 	);
 }
 

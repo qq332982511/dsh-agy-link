@@ -94,6 +94,7 @@ export interface StatusPayload {
 		mode?: 'auto' | 'manual';
 		browserOpened?: boolean;
 		code?: string;
+		detail?: string;
 	};
 	catalog?: { source: string; count: number; lastError: string | null };
 	/**

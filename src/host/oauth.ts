@@ -19,7 +19,8 @@ import { chmodSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { execFile } from 'node:child_process'
 import { writeFileAtomicSync } from '../common/atomic-write.ts'
-import { agyFetch } from './net.ts'
+import { agyFetch, agyFetchDirect, formatFetchError } from './net.ts'
+import { detectSystemProxy } from './wincred.ts'
 import { agyUserAgent } from '../domain/quota/identity.ts'
 import { AGY_ENDPOINTS, formatLocalIso, OAUTH_USERINFO_URL } from '../common/oauth-constants.ts'
 export { AGY_ENDPOINTS, formatLocalIso, OAUTH_USERINFO_URL }
@@ -138,6 +139,8 @@ export interface TokenSet {
   expiryMs?: number
   /** True when obtained via agy 1.5.31+ unified Google OAuth client. */
   unified?: boolean
+  /** Email claim extracted from OIDC id_token (fallback if userinfo fails). */
+  email?: string
 }
 
 interface TokenEndpointPayload {
@@ -145,8 +148,24 @@ interface TokenEndpointPayload {
   token_type?: string
   refresh_token?: string
   expires_in?: number
+  id_token?: string
   error?: string | { message?: string; status?: string }
   error_description?: string
+}
+
+const OAUTH_TOKEN_TIMEOUT_MS = 18_000
+const OAUTH_USERINFO_V2_URL = 'https://www.googleapis.com/oauth2/v2/userinfo'
+
+function decodeIdTokenEmail(idToken: unknown): string | undefined {
+  if (typeof idToken !== 'string') return undefined
+  const seg = idToken.split('.')[1]
+  if (!seg) return undefined
+  try {
+    const json = JSON.parse(Buffer.from(seg, 'base64url').toString('utf8')) as { email?: unknown }
+    return typeof json.email === 'string' && json.email.includes('@') ? json.email.trim() : undefined
+  } catch {
+    return undefined
+  }
 }
 
 async function postTokenForm(
@@ -157,14 +176,30 @@ async function postTokenForm(
 ): Promise<TokenEndpointPayload> {
   const { clientId, clientSecret } = resolveClientCredentials(mode)
   const body = new URLSearchParams({ client_id: clientId, client_secret: clientSecret, ...fields })
-  const res = await agyFetch(OAUTH_TOKEN_URL, {
+  const reqInit: RequestInit = {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
       'User-Agent': agyUserAgent(runtimeAgyVersion),
     },
     body: body.toString(),
-  }, proxyUrl, accountScope)
+  }
+  let res: Response
+  try {
+    res = await agyFetch(OAUTH_TOKEN_URL, reqInit, proxyUrl, accountScope, OAUTH_TOKEN_TIMEOUT_MS)
+  } catch (err) {
+    // If an auto-detected OS/env proxy failed (e.g. stale proxy on a host with direct Google access), retry direct once.
+    const usedAutoProxy = !(proxyUrl?.trim()) && Boolean(detectSystemProxy()?.trim())
+    if (usedAutoProxy) {
+      try {
+        res = await agyFetchDirect(OAUTH_TOKEN_URL, reqInit, OAUTH_TOKEN_TIMEOUT_MS)
+      } catch {
+        throw new Error(formatFetchError(err))
+      }
+    } else {
+      throw new Error(formatFetchError(err))
+    }
+  }
   const payload = (await res.json().catch(() => ({}))) as TokenEndpointPayload
   if (!res.ok) {
     const code = typeof payload.error === 'string' ? payload.error : payload.error?.status
@@ -180,12 +215,14 @@ function toTokenSet(
   refreshTokenFallback?: string,
   unified?: boolean,
 ): TokenSet {
+  const email = decodeIdTokenEmail(payload.id_token)
   return {
     access_token: payload.access_token as string,
     token_type: payload.token_type ?? 'Bearer',
     refresh_token: payload.refresh_token ?? refreshTokenFallback,
     expiryMs: typeof payload.expires_in === 'number' ? Date.now() + payload.expires_in * 1000 : undefined,
     ...(unified !== undefined ? { unified } : {}),
+    ...(email ? { email } : {}),
   }
 }
 
@@ -272,18 +309,16 @@ export async function fetchUserInfo(
   proxyUrl?: string,
   accountScope?: string,
 ): Promise<{ email?: string; name?: string } | null> {
-  try {
-    const res = await agyFetch(OAUTH_USERINFO_URL, {
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'User-Agent': agyUserAgent(runtimeAgyVersion),
-      },
-    }, proxyUrl, accountScope)
-    if (!res.ok) return null
-    return (await res.json()) as { email?: string; name?: string }
-  } catch {
-    return null
+  const headers = { Authorization: `Bearer ${accessToken}`, 'User-Agent': agyUserAgent(runtimeAgyVersion) }
+  for (const endpoint of [OAUTH_USERINFO_URL, OAUTH_USERINFO_V2_URL]) {
+    try {
+      const res = await agyFetch(endpoint, { headers }, proxyUrl, accountScope)
+      if (res.ok) return (await res.json()) as { email?: string; name?: string }
+    } catch {
+      continue
+    }
   }
+  return null
 }
 
 /** Like fetchUserEmail but propagates transport failures (slot identity verification). */
@@ -514,43 +549,36 @@ export function openBrowser(url: string): Promise<boolean> {
   })
 }
 
+function safeDecodeComponent(s: string): string {
+  if (!s.includes('%')) return s
+  try { return decodeURIComponent(s) } catch { return s }
+}
+
 /**
  * Parse a manual paste: accepts a bare authorization code or a full
  * loopback redirect URL (http://localhost:51121/oauth-callback?code=...&state=...).
  */
 export function parsePastedCode(input: string): { code: string; state?: string } | null {
-  const text = input.trim()
+  const text = input.trim().replace(/^[<"'`]+|[>"'`]+$/g, '').trim().replace(/[\r\n]+/g, '')
   if (!text) return null
-  // Full URL, schemeless loopback URL (`localhost:51121/oauth-callback?...`), or raw query string.
-  const urlCandidate = /^https?:\/\//i.test(text)
-    ? text
-    : /^(?:localhost|127\.0\.0\.1)(?::\d+)?\//i.test(text)
-      ? `http://${text}`
-      : (text.startsWith('?') || text.includes('code='))
-        ? `http://localhost/oauth-callback${text.startsWith('?') ? text : `?${text}`}`
-        : null
+  const urlMatch = /https?:\/\/[^\s"'<>]*[?&]code=[^\s"'<>]+/i.exec(text)
+  const urlCandidate = urlMatch ? urlMatch[0]
+    : /^https?:\/\//i.test(text) ? text
+    : /^(?:localhost|127\.0\.0\.1)(?::\d+)?\//i.test(text) ? `http://${text}`
+    : (text.startsWith('?') || text.includes('code=')) ? `http://localhost/oauth-callback${text.startsWith('?') ? text : `?${text}`}`
+    : null
   if (urlCandidate !== null) {
     try {
       const url = new URL(urlCandidate)
-      const code = url.searchParams.get('code')?.trim()
+      // Preserve literal `+` in query values (URLSearchParams decodes `+` as space).
+      const rawCode = /(?:^|[?&])code=([^&#]*)/i.exec(url.search)?.[1]
+      let code = safeDecodeComponent(rawCode !== undefined ? rawCode.trim() : (url.searchParams.get('code')?.trim() ?? ''))
+      if (/%2f/i.test(code)) code = safeDecodeComponent(code)
       if (!code) return null
       const state = url.searchParams.get('state')?.trim() || undefined
       return { code, state }
-    } catch {
-      return null
-    }
+    } catch { return null }
   }
-  // Bare code: Google codes look like "4/1Af..." — decode percent-encoding if copied from a query param.
-  if (/^[\w\-/.%]+$/.test(text) && text.length >= 10) {
-    let decoded = text
-    if (text.includes('%')) {
-      try {
-        decoded = decodeURIComponent(text)
-      } catch {
-        decoded = text
-      }
-    }
-    return { code: decoded }
-  }
-  return null
+  const bare = text.split('&')[0]?.trim() ?? ''
+  return /^[\w\-/.%+~=]+$/.test(bare) && bare.length >= 10 ? { code: safeDecodeComponent(bare) } : null
 }

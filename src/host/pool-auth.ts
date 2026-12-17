@@ -11,8 +11,10 @@
 // via fetchAvailableModels/userinfo -> commit into the pool. Manual code
 // (or redirect URL) paste is the fallback when the listener cannot bind.
 import { randomBytes } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { stateDir } from '../common/config.ts'
+import { formatFetchError } from './net.ts'
 import {
   buildAgyCredentialDoc,
   buildAuthorizeUrl,
@@ -59,8 +61,39 @@ export interface PoolAuthStatus {
   /** 'auto' = loopback listener live; 'manual' = paste the code/URL back. */
   mode?: 'auto' | 'manual'
   browserOpened?: boolean
-  /** Stable, locale-neutral user-facing state. Raw diagnostic details never leave the host. */
+  /** Stable, locale-neutral user-facing state. Raw secrets never leave the host. */
   code?: PoolAuthStatusCode
+  /** Redacted, short diagnostic hint (e.g. HTTP status / network error code) for troubleshooting. */
+  detail?: string
+}
+
+/** Redact tokens, codes, URLs, credentials and emails before returning or logging an auth failure hint. */
+export function sanitizeAuthDetail(detail: unknown): string | undefined {
+  if (detail === undefined || detail === null) return undefined
+  const raw = formatFetchError(detail).replace(/[\r\n]+/g, ' ').trim()
+  if (!raw) return undefined
+  const clean = raw
+    .replace(/(?:ya29\.[A-Za-z0-9._-]+|1\/\/[A-Za-z0-9._-]+|4\/[A-Za-z0-9._/%-]+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/g, '<redacted>')
+    .replace(/https?:\/\/[^\s"'<>]+/gi, (u) => {
+      try { const p = new URL(u); return `${p.protocol}//${p.host}${p.pathname}` } catch { return '<url>' }
+    })
+    .replace(/([a-zA-Z0-9._%+-]+)@([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g, '<email>')
+    .replace(/:\/\/([^:@/\s]+):([^@/\s]+)@/g, '://<user>:***@')
+    .trim()
+  return clean ? (clean.length > 160 ? clean.slice(0, 157) + '...' : clean) : undefined
+}
+
+function appendAuthDiagLog(line: string): void {
+  if (process.env.NODE_TEST_CONTEXT !== undefined) return
+  try {
+    const dir = join(stateDir(), 'logs')
+    mkdirSync(dir, { recursive: true })
+    const file = join(dir, 'auth.log')
+    appendFileSync(file, `${new Date().toISOString()} ${line}\n`, { encoding: 'utf8', mode: 0o600 })
+    chmodSync(file, 0o600)
+  } catch (e) {
+    void e
+  }
 }
 
 interface ActiveFlow {
@@ -205,6 +238,7 @@ export class PoolAuthFlow {
       mode,
       browserOpened,
       code: browserOpened ? undefined : 'browser_manual',
+      detail: undefined,
     })
     this.log(`pool auth begun (${mode} mode, browserOpened=${browserOpened}${active.primary ? ', primary' : ''})`)
 
@@ -405,7 +439,7 @@ export class PoolAuthFlow {
       const tokens = await this.exchange(code, flow.verifier, flow.proxyUrl)
       if (this.flow !== flow) return
       if (flow.accountId) {
-        const email = await this.userEmail(tokens.access_token, flow.proxyUrl)
+        const email = (await this.userEmail(tokens.access_token, flow.proxyUrl)) ?? tokens.email
         if (this.flow !== flow) return
         const account = this.pool.getAccount(flow.accountId)
         if (!account || !account.dir || account.systemHome || !email || !tokens.refresh_token) {
@@ -433,7 +467,7 @@ export class PoolAuthFlow {
         this.onUpdate?.()
         return
       }
-      const email = await this.userEmail(tokens.access_token, flow.proxyUrl)
+      const email = (await this.userEmail(tokens.access_token, flow.proxyUrl)) ?? tokens.email
       if (this.flow !== flow) return
       const tokenFile = flow.primary
         ? this.installAccountTokens(flow.dir, tokens, email)
@@ -530,16 +564,17 @@ export class PoolAuthFlow {
 
   private fail(code: PoolAuthStatusCode, detail?: unknown): void {
     const flow = this.flow
-    // The existing host diagnostic sink may retain raw failure detail; never
-    // return it through the customer-facing HTTP/status contract.
-    this.log(`pool auth failed [${code}]${detail ? `: ${detail instanceof Error ? detail.message : String(detail)}` : ''}`)
+    const safeDetail = sanitizeAuthDetail(detail)
+    const msg = `pool auth failed [${code}]${safeDetail ? `: ${safeDetail}` : ''}`
+    this.log(msg)
+    appendAuthDiagLog(msg)
     if (flow) {
       if (flow.listener) void flow.listener.close().catch(() => undefined)
       // Never delete the real HOME of a primary login attempt.
       if (!flow.primary) this.pool.cleanupStagingSlot(flow.dir)
       this.flow = null
     }
-    this.setStatus({ phase: 'failed', code })
+    this.setStatus({ phase: 'failed', code, ...(safeDetail ? { detail: safeDetail } : { detail: undefined }) })
   }
 
   async cancel(): Promise<PoolAuthStatus & { ok: boolean }> {

@@ -32,7 +32,7 @@ export interface AuthFlow {
 	setAuthCodeInput: (value: string) => void;
 	tokenInput: string;
 	setTokenInput: (value: string) => void;
-	safeMessage: (code?: string) => string;
+	safeMessage: (code?: string, detail?: string) => string;
 	handleBeginAddAccount: () => Promise<void>;
 	handleBeginReauth: (acc: ManagedAccount) => Promise<void>;
 	handleCompleteAddAccount: () => Promise<void>;
@@ -43,9 +43,10 @@ export interface AuthFlow {
 	flowActive: boolean;
 }
 
-function toSafeMessage(t: Translator, code?: string): string {
+function toSafeMessage(t: Translator, code?: string, detail?: string): string {
 	const key = `auth.code.${code ?? ''}` as AgyLocaleKey;
-	return code && key in en ? t(key) : t('api.genericError');
+	const base = code && key in en ? t(key) : t('api.genericError');
+	return detail ? `${base} (${detail})` : base;
 }
 
 async function startPoolBeginRequest(
@@ -76,7 +77,7 @@ export function useAuthFlow({ status, refresh, showToast, setLoadingAction, t }:
 	const [tokenInput, setTokenInput] = useState('');
 	const flowStartedRef = useRef(false);
 
-	const safeMessage = (code?: string): string => toSafeMessage(t, code);
+	const safeMessage = (code?: string, detail?: string): string => toSafeMessage(t, code, detail);
 	const beginDeps = { refresh, showToast, setLoadingAction, t, flowStartedRef };
 
 	const resetForm = () => {
@@ -99,7 +100,7 @@ export function useAuthFlow({ status, refresh, showToast, setLoadingAction, t }:
 			showToast(safeMessage(pa.code), 'success');
 		} else if (pa.phase === 'failed') {
 			flowStartedRef.current = false;
-			showToast(safeMessage(pa.code), 'error');
+			showToast(safeMessage(pa.code, pa.detail), 'error');
 		}
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [addingAccount, status?.poolAuth?.phase, status?.poolAuth?.code]);
@@ -139,7 +140,7 @@ export function useAuthFlow({ status, refresh, showToast, setLoadingAction, t }:
 			await refresh();
 			showToast(safeMessage(res.code), 'success');
 		} else {
-			showToast(safeMessage(res?.code), 'error');
+			showToast(safeMessage(res?.code, typeof res?.detail === 'string' ? res.detail : undefined), 'error');
 		}
 	};
 

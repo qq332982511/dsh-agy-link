@@ -80,6 +80,7 @@ function handlePoolCompleteAdd(services: HostServices, req: unknown, res: unknow
           ok: st.ok,
           phase: st.phase,
           code: st.code,
+          ...(st.detail ? { detail: st.detail } : {}),
           pool: safePoolSnapshot(pool),
         })
       })
