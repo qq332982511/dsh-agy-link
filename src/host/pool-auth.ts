@@ -11,7 +11,7 @@
 // via fetchAvailableModels/userinfo -> commit into the pool. Manual code
 // (or redirect URL) paste is the fallback when the listener cannot bind.
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   buildAgyCredentialDoc,
@@ -25,6 +25,7 @@ import {
   startCallbackListener,
   writeAgyTokenFile,
   type CallbackHandle,
+  type TokenSet,
 } from './oauth.ts'
 import type { ManagedAccount } from '../common/pool-types.ts'
 import { macFileAuthOnly } from '../common/config.ts'
@@ -132,7 +133,13 @@ export class PoolAuthFlow {
     this.onUpdate = deps.onUpdate
     this.onIsolatedAccountCommitted = deps.onIsolatedAccountCommitted
     this.onAccountReauthenticated = deps.onAccountReauthenticated
-    this.writeSlot = deps.writeSlot ?? ((raw) => writeWindowsCredentialRaw(raw, 'gemini:antigravity'))
+    this.writeSlot = deps.writeSlot ?? ((raw) => {
+      const ok = writeWindowsCredentialRaw(raw, 'gemini:antigravity')
+      if (/"unified"\s*:\s*true\b/.test(raw)) {
+        return writeWindowsCredentialRaw(raw, 'gemini:antigravity-unified', 'antigravity-unified') || ok
+      }
+      return ok
+    })
     this.writeKeyring = deps.writeKeyring ?? ((raw, homeDir) => writeSystemKeyringRaw(raw, homeDir))
   }
 
@@ -242,6 +249,15 @@ export class PoolAuthFlow {
     })
   }
 
+  /** Write legacy + unified token files into `homeDir` and back up both. */
+  private installAccountTokens(homeDir: string, tokens: TokenSet, email?: string): string {
+    const legacyFile = writeAgyTokenFile(homeDir, tokens, { email, unified: tokens.unified })
+    saveCredentialBackup(legacyFile)
+    const unifiedFile = legacyFile + '-unified'
+    if (existsSync(unifiedFile)) saveCredentialBackup(unifiedFile)
+    return legacyFile
+  }
+
   /**
    * Import an account using an existing refresh_token or OAuth token JSON document.
    * If an account with matching email exists, its credential file is updated in place
@@ -281,13 +297,12 @@ export class PoolAuthFlow {
 
       if (existing) {
         if (existing.dir && !existing.systemHome) {
-          const stagedFile = writeAgyTokenFile(existing.dir, tokens)
-          saveCredentialBackup(stagedFile)
+          this.installAccountTokens(existing.dir, tokens, email)
         } else if (process.platform === 'win32') {
           try {
             // Same document the on-disk writer produces — crucially WITH an
             // `expiry`, so a missing field cannot be read as "valid forever".
-            const docStr = buildAgyCredentialDoc(tokens)
+            const docStr = buildAgyCredentialDoc(tokens, Date.now(), { email, unified: tokens.unified })
             this.writeSlot(docStr)
             writePrimaryCredential({ raw: docStr, email, savedAt: Date.now() }, this.pool.dir)
             // Explicit user action (refresh-token import): the file-based mirror
@@ -299,8 +314,7 @@ export class PoolAuthFlow {
         } else if (process.env.NODE_TEST_CONTEXT === undefined) {
           try {
             const { homedir } = await import('node:os')
-            const primaryFile = writeAgyTokenFile(homedir(), tokens)
-            saveCredentialBackup(primaryFile)
+            const primaryFile = this.installAccountTokens(homedir(), tokens, email)
             if (!macFileAuthOnly()) {
               this.writeKeyring(readFileSync(primaryFile, 'utf8'), homedir())
             }
@@ -329,10 +343,11 @@ export class PoolAuthFlow {
 
       // New account: create staging slot -> write token -> commit
       const staging = this.pool.createStagingSlot()
-      writeAgyTokenFile(staging.dir, tokens)
+      writeAgyTokenFile(staging.dir, tokens, { email, unified: tokens.unified })
       const targetAcc = this.pool.commitStagingAccount(staging.id, staging.dir, alias, email, proxyUrl)
       const accountFile = join(targetAcc.dir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
       saveCredentialBackup(accountFile)
+      if (existsSync(accountFile + '-unified')) saveCredentialBackup(accountFile + '-unified')
       this.onIsolatedAccountCommitted?.(targetAcc)
       void this.quota.refreshAccountQuota(targetAcc, true).catch(() => undefined)
       this.log(`imported refresh token as new account ${targetAcc.id}${email ? ` <${email}>` : ''}`)
@@ -403,12 +418,7 @@ export class PoolAuthFlow {
           this.fail('identity_mismatch')
           return
         }
-        const stagedFile = writeAgyTokenFile(flow.dir, tokens)
-        const targetDir = join(account.dir, '.gemini', 'antigravity-cli')
-        mkdirSync(targetDir, { recursive: true })
-        const targetFile = join(targetDir, 'antigravity-oauth-token')
-        renameSync(stagedFile, targetFile)
-        saveCredentialBackup(targetFile)
+        this.installAccountTokens(account.dir, tokens, email)
         this.pool.updateAccountQuotas(account.id, {}, email)
         // A completed OAuth login is an explicit user action (unlike an
         // automatic quota refresh), so it may lift a terminal quarantine.
@@ -423,32 +433,24 @@ export class PoolAuthFlow {
         this.onUpdate?.()
         return
       }
-      const tokenFile = writeAgyTokenFile(flow.dir, tokens)
-      if (flow.primary) {
-        saveCredentialBackup(tokenFile)
-      }
+      const email = await this.userEmail(tokens.access_token, flow.proxyUrl)
+      if (this.flow !== flow) return
+      const tokenFile = flow.primary
+        ? this.installAccountTokens(flow.dir, tokens, email)
+        : writeAgyTokenFile(flow.dir, tokens, { email, unified: tokens.unified })
       if (flow.primary && process.platform === 'win32') {
         try {
           const raw = readFileSync(tokenFile, 'utf8')
           this.writeSlot(raw)
+          // Record the freshly verified primary credential so every later slot
+          // handoff restores THIS login instead of "whatever the slot held".
+          writePrimaryCredential({ raw, email, savedAt: Date.now() }, this.pool.dir)
         } catch {
           // best-effort
         }
       } else if (flow.primary) {
         try {
           this.writeKeyring(readFileSync(tokenFile, 'utf8'), flow.dir)
-        } catch {
-          // best-effort
-        }
-      }
-      const email = await this.userEmail(tokens.access_token, flow.proxyUrl)
-      if (this.flow !== flow) return
-      if (flow.primary && process.platform === 'win32') {
-        try {
-          // Record the freshly verified primary credential so every later slot
-          // handoff restores THIS login instead of "whatever the slot held".
-          const raw = readFileSync(tokenFile, 'utf8')
-          writePrimaryCredential({ raw, email, savedAt: Date.now() }, this.pool.dir)
         } catch {
           // best-effort
         }
@@ -493,11 +495,7 @@ export class PoolAuthFlow {
         ? this.pool.getAccounts().find((a) => !a.systemHome && Boolean(a.dir) && a.email?.toLowerCase() === normalizedNewEmail)
         : undefined
       if (duplicateIso) {
-        const targetDir = join(duplicateIso.dir, '.gemini', 'antigravity-cli')
-        mkdirSync(targetDir, { recursive: true })
-        const targetFile = join(targetDir, 'antigravity-oauth-token')
-        renameSync(tokenFile, targetFile)
-        saveCredentialBackup(targetFile)
+        this.installAccountTokens(duplicateIso.dir, tokens, email)
         if (flow.alias?.trim()) this.pool.setAccountAlias(duplicateIso.id, flow.alias.trim())
         if (flow.proxyUrl?.trim()) this.pool.setAccountProxy(duplicateIso.id, flow.proxyUrl.trim())
         this.pool.clearAuthRequired(duplicateIso.id, true)
@@ -516,6 +514,7 @@ export class PoolAuthFlow {
       const acc = this.pool.commitStagingAccount(flow.stagingId, flow.dir, flow.alias, email, flow.proxyUrl)
       const accountFile = join(acc.dir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
       saveCredentialBackup(accountFile)
+      if (existsSync(accountFile + '-unified')) saveCredentialBackup(accountFile + '-unified')
       this.onIsolatedAccountCommitted?.(acc)
       this.log(`pool auth committed account ${acc.id}${email ? ` <${email}>` : ''}`)
       // Quota refresh is best-effort; the account is usable regardless.

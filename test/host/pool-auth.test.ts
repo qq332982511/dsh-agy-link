@@ -341,3 +341,94 @@ test('a primary login after the primary slot was deleted re-creates it instead o
   assert.equal(kept.systemHome, undefined)
   assert.equal(pool.getAccounts().length, 2)
 })
+
+test('unified OAuth: authorize URL, dual-file token install, stale unified cleanup, and paste parsing', async () => {
+  const {
+    AGY_PUBLIC_CLIENT_ID,
+    AGY_UNIFIED_CLIENT_ID,
+    buildAuthorizeUrl,
+    parsePastedCode,
+    writeAgyTokenFile,
+  } = await import('../../src/host/oauth.ts')
+
+  // Default authorize URL uses agy 1.5.31+ unified client + flexible-api scope.
+  const prevCid = process.env.AGY_CLIENT_ID
+  delete process.env.AGY_CLIENT_ID
+  try {
+    const url = new URL(buildAuthorizeUrl('chal', 'st'))
+    assert.equal(url.searchParams.get('client_id'), AGY_UNIFIED_CLIENT_ID)
+    assert.equal(url.searchParams.get('scope'), 'https://www.googleapis.com/auth/flexible-api')
+
+    // BYO OAuth client env override keeps standard scopes.
+    process.env.AGY_CLIENT_ID = 'custom-byo-client.apps.googleusercontent.com'
+    const byoUrl = new URL(buildAuthorizeUrl('chal', 'st'))
+    assert.equal(byoUrl.searchParams.get('client_id'), 'custom-byo-client.apps.googleusercontent.com')
+    assert.ok(byoUrl.searchParams.get('scope')?.includes('cloud-platform'))
+    assert.notEqual(byoUrl.searchParams.get('client_id'), AGY_PUBLIC_CLIENT_ID)
+  } finally {
+    if (prevCid === undefined) delete process.env.AGY_CLIENT_ID
+    else process.env.AGY_CLIENT_ID = prevCid
+  }
+
+  // Unified write creates legacy + unified + unified-session marker with unified:true & id_token_email.
+  const home = mkdtempSync(join(tmpdir(), 'agy-unified-write-'))
+  const legacyPath = writeAgyTokenFile(home, { access_token: 'at1', refresh_token: 'rt1', unified: true }, { email: 'user@example.com' })
+  const unifiedPath = legacyPath + '-unified'
+  const sessionPath = legacyPath + '-unified-session'
+  assert.equal(existsSync(legacyPath), true)
+  assert.equal(existsSync(unifiedPath), true)
+  assert.equal(existsSync(sessionPath), true)
+  const doc = JSON.parse(readFileSync(unifiedPath, 'utf8'))
+  assert.equal(doc.unified, true)
+  assert.equal(doc.id_token_email, 'user@example.com')
+  assert.equal(doc.token.refresh_token, 'rt1')
+
+  // Legacy write removes stale unified files so they cannot shadow the legacy token.
+  writeAgyTokenFile(home, { access_token: 'at2', refresh_token: 'rt2', unified: false }, { email: 'user@example.com' })
+  assert.equal(existsSync(legacyPath), true)
+  assert.equal(existsSync(unifiedPath), false)
+  assert.equal(existsSync(sessionPath), false)
+
+  // Manual paste parser handles schemeless localhost URL, raw query string, and percent-encoded bare codes.
+  assert.deepEqual(
+    parsePastedCode('localhost:51121/oauth-callback?code=4%2F0AbCdEf12345&state=s1'),
+    { code: '4/0AbCdEf12345', state: 's1' },
+  )
+  assert.deepEqual(
+    parsePastedCode('code=4%2F0AbCdEf12345&state=s2'),
+    { code: '4/0AbCdEf12345', state: 's2' },
+  )
+  assert.deepEqual(
+    parsePastedCode('4%2F0AbCdEf12345'),
+    { code: '4/0AbCdEf12345' },
+  )
+})
+
+test('reauthentication overwrites stale antigravity-oauth-token-unified and creates session marker', async () => {
+  const { pool, quota } = fixture()
+  quota.refreshAccountQuota = async () => null
+  const account = pool.createAccountSlot('UnifiedBackup')
+  pool.updateAccountQuotas(account.id, {}, 'u@example.com')
+  const cliDir = join(account.dir, '.gemini', 'antigravity-cli')
+  const legacyFile = join(cliDir, 'antigravity-oauth-token')
+  const unifiedFile = legacyFile + '-unified'
+  const sessionFile = legacyFile + '-unified-session'
+  writeFileSync(unifiedFile, JSON.stringify({ token: { access_token: 'stale', refresh_token: 'rt_stale' }, auth_method: 'consumer', unified: true }))
+
+  const flow = new PoolAuthFlow(pool, quota, () => {}, {
+    ...noMachineWrites,
+    openBrowser: async () => true,
+    exchangeCode: async () => ({ access_token: 'fresh_at', refresh_token: 'rt_fresh', unified: true }),
+    fetchUserEmail: async () => 'u@example.com',
+  })
+  await flow.beginAccount(account.id)
+  const res = await flow.submitCode('4/1AfFreshUnifiedCode')
+  assert.equal(res.ok, true)
+  assert.equal(existsSync(unifiedFile), true)
+  assert.equal(existsSync(sessionFile), true)
+  assert.equal(existsSync(unifiedFile + '.bak'), true)
+  const parsed = JSON.parse(readFileSync(unifiedFile, 'utf8'))
+  assert.equal(parsed.token.refresh_token, 'rt_fresh')
+  assert.equal(parsed.unified, true)
+  assert.equal(parsed.id_token_email, 'u@example.com')
+})

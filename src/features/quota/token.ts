@@ -46,6 +46,7 @@ export interface RefreshedTokenInput {
   access_token: string
   expiryMs?: number
   refresh_token?: string
+  unified?: boolean
 }
 
 /** The subset of AccountPoolManager touched by token refresh. */
@@ -101,41 +102,36 @@ function execFileT(file: string, args: readonly string[], timeoutMs: number): Pr
   })
 }
 
-/**
- * Reads the active primary Antigravity OAuth token from the Linux Secret
- * Service (GNOME Keyring / KDE Wallet via FreeDesktop secrets). agy 1.1.15+
- * on Linux stores primary credentials via go-keyring under service "gemini"
- * / username "antigravity" — the same JSON shape as the macOS Keychain.
- * GH #8: without this reader, Linux quota resolution always returned null.
- */
+const KEYRING_USERS = ['antigravity-unified', 'antigravity'] as const
+
+/** Reads the primary Antigravity OAuth token from Linux Secret Service (unified first, then legacy). */
 export async function readLinuxSecretToken(): Promise<StoredToken | null> {
   if (process.platform !== 'linux') return null
 
-  // 1. secret-tool (standard libsecret CLI) when available.
-  try {
-    const raw = (await execFileT('secret-tool', ['lookup', 'service', 'gemini', 'username', 'antigravity'], 3000)).trim()
-    if (raw) {
-      const tok = parseGoKeyringPayload(raw)
-      if (tok) return tok
+  for (const user of KEYRING_USERS) {
+    try {
+      const raw = (await execFileT('secret-tool', ['lookup', 'service', 'gemini', 'username', user], 3000)).trim()
+      if (raw) {
+        const tok = parseGoKeyringPayload(raw)
+        if (tok) return tok
+      }
+    } catch {
+      continue
     }
-  } catch {
-    // fall through to the DBus fallback
   }
 
-  // 2. Direct Secret Service query via python3 + dbus (preinstalled on most
-  //    desktop distros). Matches go-keyring's attribute pair exactly.
+  // Direct Secret Service query via python3 + dbus (matches go-keyring attributes).
   const pyScript = [
     'import dbus, sys',
     'try:',
     '    bus = dbus.SessionBus()',
-    '    svc = bus.get_object("org.freedesktop.secrets", "/org/freedesktop/secrets")',
-    '    iface = dbus.Interface(svc, "org.freedesktop.Secret.Service")',
+    '    iface = dbus.Interface(bus.get_object("org.freedesktop.secrets", "/org/freedesktop/secrets"), "org.freedesktop.Secret.Service")',
     '    sp = iface.OpenSession("plain", "")[1]',
-    '    res = iface.SearchItems({"service": "gemini", "username": "antigravity"})',
-    '    if res and res[0]:',
-    '        item = bus.get_object("org.freedesktop.secrets", res[0][0])',
-    '        sec = dbus.Interface(item, "org.freedesktop.Secret.Item").GetSecret(sp)',
-    '        sys.stdout.write(bytes(sec[2]).decode("utf-8"))',
+    '    for u in ("antigravity-unified", "antigravity"):',
+    '        res = iface.SearchItems({"service": "gemini", "username": u})',
+    '        if res and res[0]:',
+    '            sec = dbus.Interface(bus.get_object("org.freedesktop.secrets", res[0][0]), "org.freedesktop.Secret.Item").GetSecret(sp)',
+    '            sys.stdout.write(bytes(sec[2]).decode("utf-8")); break',
     'except Exception:',
     '    pass',
   ].join('\n')
@@ -153,47 +149,44 @@ export async function readLinuxSecretToken(): Promise<StoredToken | null> {
   return null
 }
 
-/**
- * Reads the active primary Antigravity OAuth token from the macOS Keychain.
- * agy 1.1.15+ on macOS stores primary credentials via go-keyring in the Keychain
- * under service "gemini" / account "antigravity" (base64-encoded JSON).
- */
+/** Reads the primary Antigravity OAuth token from macOS Keychain (unified first, then legacy). */
 export async function readMacKeychainToken(): Promise<StoredToken | null> {
   if (process.platform !== 'darwin' || macFileAuthOnly()) return null
-  try {
-    const home = homedir()
-    const candidates = [
-      join(home, 'Library', 'Keychains', 'login.keychain-db'),
-      join(home, 'Library', 'Keychains', 'login.keychain'),
-    ]
-    const targetKc = candidates.find((p) => existsSync(p))
-    const args = ['find-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w']
-    if (targetKc) args.push(targetKc)
-    const raw = (await execFileT('security', args, 3000)).trim()
-    if (!raw) return null
-    return parseGoKeyringPayload(raw)
-  } catch {
-    return null
+  const home = homedir()
+  const targetKc = [
+    join(home, 'Library', 'Keychains', 'login.keychain-db'),
+    join(home, 'Library', 'Keychains', 'login.keychain'),
+  ].find((p) => existsSync(p))
+  for (const user of KEYRING_USERS) {
+    try {
+      const args = ['find-generic-password', '-s', 'gemini', '-a', user, '-w']
+      if (targetKc) args.push(targetKc)
+      const raw = (await execFileT('security', args, 3000)).trim()
+      if (raw) {
+        const tok = parseGoKeyringPayload(raw)
+        if (tok) return tok
+      }
+    } catch {
+      continue
+    }
   }
+  return null
 }
 
-/**
- * Read the primary Antigravity OAuth token from Windows Credential Manager.
- * agy on Windows stores it via go-keyring under target `gemini:antigravity`
- * (user `antigravity`) as a UTF-8 JSON blob with the same shape as macOS
- * Keychain / Linux Secret Service. Without this reader the quota panel stays
- * empty on Windows: the on-disk token file is often absent while agy itself
- * still authenticates via CredRead (issue #30).
- */
+/** Read the primary Antigravity OAuth token from Windows Credential Manager (unified first, then legacy). */
 export async function readWindowsCredentialToken(): Promise<StoredToken | null> {
   if (process.platform !== 'win32') return null
-  try {
-    const raw = await readWindowsCredentialRawAsync('gemini:antigravity')
-    if (!raw || isNonConsumerCredential(raw)) return null
-    return parseGoKeyringPayload(raw)
-  } catch {
-    return null
+  for (const target of ['gemini:antigravity-unified', 'gemini:antigravity']) {
+    try {
+      const raw = await readWindowsCredentialRawAsync(target)
+      if (!raw || isNonConsumerCredential(raw)) continue
+      const tok = parseGoKeyringPayload(raw)
+      if (tok) return tok
+    } catch {
+      continue
+    }
   }
+  return null
 }
 
 /** Dispatch to the platform keyring reader (no-op on unsupported platforms). */
@@ -427,12 +420,17 @@ export function persistRefreshedToken(
         ...(expiryIso ? { expiry: expiryIso } : source.expiry !== undefined ? { expiry: source.expiry } : {}),
       },
       auth_method: typeof existing.auth_method === 'string' ? existing.auth_method : 'consumer',
-      ...(existing.unified === true ? { unified: true } : {}),
+      ...(existing.unified === true || tokens.unified === true ? { unified: true } : {}),
       ...(idTokenEmail ? { id_token_email: idTokenEmail } : {}),
     }
     const raw = JSON.stringify(doc)
     writeFileAtomicSync(file, raw, 0o600)
     try { chmodSync(file, 0o600) } catch { /* Windows: mode bits unsupported */ }
+    if (file.endsWith('-unified')) {
+      writeFileAtomicSync(file + '-session', '', 0o600)
+      const legacy = quotaTokenFilePath(account)
+      if (existsSync(legacy)) { writeFileAtomicSync(legacy, raw, 0o600) }
+    }
     if ((account.dir && !account.systemHome) || isWinPrimary) saveCredentialBackup(file, raw)
   } catch {
     // Best-effort
@@ -470,7 +468,7 @@ export function isCurrentAccountGrant(
 ): boolean {
   if (account.systemHome || !account.dir) return true
   try {
-    return deps.parseCredentialDoc(readFileSync(quotaTokenFilePath(account), 'utf8'))?.refreshToken === refreshToken
+    return deps.parseCredentialDoc(readFileSync(resolveExistingTokenFile(account), 'utf8'))?.refreshToken === refreshToken
   } catch {
     return false
   }
@@ -536,7 +534,7 @@ async function getValidAccessTokenUncached(
   // Expired or missing access token — refresh if we have a refresh_token
   if (tok.refreshToken) {
     try {
-      const refreshed = await refreshTokens(tok.refreshToken, deps.proxyFor(account), account.id)
+      const refreshed = await refreshTokens(tok.refreshToken, deps.proxyFor(account), account.id, { unified: tok.unified })
       if (!isCurrentAccountGrant(deps, account, tok.refreshToken)) return null
       if (process.platform !== 'win32' && (account.systemHome || !account.dir)) {
         const liveKeychain = await deps.readSystemKeychainToken().catch(() => null)
@@ -560,6 +558,7 @@ async function getValidAccessTokenUncached(
             // Carry the grant identity forward — losing it made the credential
             // unidentifiable and disabled every corruption guard.
             refresh_token: nextRefreshToken,
+            unified: refreshed.unified ?? tok.unified,
           },
           tok.refreshToken,
         )

@@ -17,6 +17,8 @@ export interface StoredToken {
   refreshToken?: string
   /** Epoch milliseconds, parsed from either ISO strings or numbers. */
   expiryMs?: number
+  /** True when issued by agy 1.5.31+ unified Google OAuth. */
+  unified?: boolean
 }
 
 /** Coerce an expiry value (ISO string, epoch millis, or epoch seconds) to ms. */
@@ -61,7 +63,7 @@ export function normalizeStoredToken(raw: Record<string, unknown>): StoredToken 
     parseExpiryMs(source.expires_in ? Date.now() / 1000 + Number(source.expires_in) : undefined) ??
     parseExpiryMs(raw.expiry)
   if (!accessToken && !refreshToken) return null
-  return { accessToken, refreshToken, expiryMs }
+  return { accessToken, refreshToken, expiryMs, ...(raw.unified === true ? { unified: true } : {}) }
 }
 
 /**

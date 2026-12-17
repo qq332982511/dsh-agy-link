@@ -7,7 +7,7 @@
 // convention; result recovery uses the union, because a recovered tool result
 // is written into DSH's session log and that history can be replayed to
 // whatever model the session later switches to.
-export const SENSITIVE_PATH_RE = /(?:^|[/\\])(?:\.env(?:\.[^/\\]+)?|antigravity-oauth-token(?:-unified)?(?:\.bak)?|\.primary-credential\.json|\.ssh|Keychains|id_rsa|id_ed25519)(?:$|[/\\])/i
+export const SENSITIVE_PATH_RE = /(?:^|[/\\])(?:\.env(?:\.[^/\\]+)?|antigravity-oauth-token(?:-unified(?:-session)?)?(?:\.bak)?|\.primary-credential\.json|\.ssh|Keychains|id_rsa|id_ed25519)(?:$|[/\\])/i
 
 /**
  * Files that are credentials by convention: env files, netrc-style logins, key

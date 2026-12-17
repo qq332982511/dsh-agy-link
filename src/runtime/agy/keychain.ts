@@ -24,32 +24,42 @@ export { GO_KEYRING_PREFIX, unwrapGoKeyringPayload }
 export function writeSystemKeyringRaw(rawJson: string, userHome: string = homedir()): boolean {
   if (macFileAuthOnly() || process.env.NODE_TEST_CONTEXT !== undefined) return false
   const encoded = GO_KEYRING_PREFIX + Buffer.from(rawJson, 'utf8').toString('base64')
+  const isUnified = /"unified"\s*:\s*true\b/.test(rawJson)
+  const accounts = isUnified ? ['antigravity-unified', 'antigravity'] : ['antigravity']
   if (process.platform === 'darwin') {
-    try {
-      const candidates = [
-        join(userHome, 'Library', 'Keychains', 'login.keychain-db'),
-        join(userHome, 'Library', 'Keychains', 'login.keychain'),
-      ]
-      const targetKc = candidates.find((p) => existsSync(p))
-      const args = ['add-generic-password', '-U', '-s', 'gemini', '-a', 'antigravity', '-w', encoded]
-      if (targetKc) args.push(targetKc)
-      execFileSync('security', args, { stdio: 'ignore', timeout: 5_000 })
-      return true
-    } catch {
-      return false
+    let ok = false
+    const candidates = [
+      join(userHome, 'Library', 'Keychains', 'login.keychain-db'),
+      join(userHome, 'Library', 'Keychains', 'login.keychain'),
+    ]
+    const targetKc = candidates.find((p) => existsSync(p))
+    for (const account of accounts) {
+      try {
+        const args = ['add-generic-password', '-U', '-s', 'gemini', '-a', account, '-w', encoded]
+        if (targetKc) args.push(targetKc)
+        execFileSync('security', args, { stdio: 'ignore', timeout: 5_000 })
+        ok = true
+      } catch {
+        continue
+      }
     }
+    return ok
   }
   if (process.platform === 'linux') {
-    try {
-      const res = spawnSync(
-        'secret-tool',
-        ['store', '--label=gemini', 'service', 'gemini', 'username', 'antigravity'],
-        { input: encoded, encoding: 'utf8', stdio: ['pipe', 'ignore', 'ignore'], timeout: 5_000 },
-      )
-      return res.status === 0
-    } catch {
-      return false
+    let ok = false
+    for (const account of accounts) {
+      try {
+        const res = spawnSync(
+          'secret-tool',
+          ['store', '--label=gemini', 'service', 'gemini', 'username', account],
+          { input: encoded, encoding: 'utf8', stdio: ['pipe', 'ignore', 'ignore'], timeout: 5_000 },
+        )
+        if (res.status === 0) ok = true
+      } catch {
+        continue
+      }
     }
+    return ok
   }
   return false
 }

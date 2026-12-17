@@ -9,7 +9,7 @@ import type { EcosystemSyncReport } from '../../common/ecosystem-types.ts'
 import type { ManagedAccount } from '../../common/pool-types.ts'
 import { isInternalBridgeKey, isInternalHookKey, stripBom } from './inventory.ts'
 
-const SENSITIVE_NAME_RE = /^(?:\.env(?:\.|$)|antigravity-oauth-token(?:-unified)?(?:\.bak)?$|\.primary-credential\.json$|id_rsa$|id_ed25519$)|(?:\.pem|\.key)$/i
+const SENSITIVE_NAME_RE = /^(?:\.env(?:\.|$)|antigravity-oauth-token(?:-unified(?:-session)?)?(?:\.bak)?$|\.primary-credential\.json$|id_rsa$|id_ed25519$)|(?:\.pem|\.key)$/i
 const SYNC_SUBDIRS = ['plugins', 'skills', 'rules', 'agents'] as const
 const CONFIG_ALLOWLIST_FILES = ['plugins.json', 'skills.json', 'GEMINI.md', 'AGENTS.md'] as const
 const GEMINI_ROOT_ALLOWLIST_FILES = ['GEMINI.md', 'AGENTS.md'] as const

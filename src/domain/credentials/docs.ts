@@ -354,6 +354,11 @@ export function syncPrimaryDiskTokenFile(
   }
   if (!writeFileAtomic(file, plain)) return false
   saveCredentialBackup(file, plain)
+  if (/"unified"\s*:\s*true\b/.test(plain)) {
+    const unifiedFile = join(dir, 'antigravity-oauth-token-unified')
+    if (writeFileAtomic(unifiedFile, plain)) saveCredentialBackup(unifiedFile, plain)
+    writeFileAtomic(join(dir, 'antigravity-oauth-token-unified-session'), '')
+  }
   log?.('[agy-link] synced primary credential to disk token file for file-based/WSL auth')
   return true
 }

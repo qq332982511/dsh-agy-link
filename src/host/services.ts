@@ -149,7 +149,9 @@ function wirePoolAndAccountRuntime(opts: {
   setGatewayCredentialsReader((cfgArg, baseEnv) => gateway.resolveConfig(cfgArg ?? getConfig(), baseEnv))
   for (const account of pool.getAccounts()) {
     if (account.dir && !account.systemHome) {
-      readAccountCredential(join(account.dir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), log)
+      const legacyFile = join(account.dir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+      readAccountCredential(legacyFile + '-unified', log)
+      readAccountCredential(legacyFile, log)
     }
   }
   const quota = new QuotaService(pool, () => getConfig().proxyUrl || detectSystemProxy() || '', version, {

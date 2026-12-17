@@ -15,7 +15,7 @@
 // directly for isolated-HOME pool accounts.
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
-import { chmodSync } from 'node:fs'
+import { chmodSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { execFile } from 'node:child_process'
 import { writeFileAtomicSync } from '../common/atomic-write.ts'
@@ -29,6 +29,10 @@ export { AGY_ENDPOINTS, formatLocalIso, OAUTH_USERINFO_URL }
  * desktop product and its agy CLI (also embedded in many public tools).
  * Not secrets owned by this project; AGY_CLIENT_ID / AGY_CLIENT_SECRET env
  * vars override them for BYO OAuth app setups.
+ *
+ * agy >= 1.5.31 migrated to unified Google OAuth (`AGY_UNIFIED_CLIENT_ID` +
+ * `flexible-api` scope + `antigravity-oauth-token-unified`). The legacy client
+ * pair is retained for refreshing pre-1.5.31 refresh tokens.
  */
 export const AGY_PUBLIC_CLIENT_ID =
   '1071006060591' + '-' + 'tmhssin2h21lcre235vtolojh4g403ep' + '.' + 'apps.googleusercontent.com'
@@ -36,17 +40,35 @@ export const AGY_PUBLIC_CLIENT_ID =
 export const AGY_PUBLIC_CLIENT_SECRET =
   'GOCSPX' + '-' + 'K58FWR486LdL' + 'J1mLB8sXC4z6qDAf'
 
-export function resolveClientCredentials(): { clientId: string; clientSecret: string } {
-  return {
-    clientId: process.env.AGY_CLIENT_ID || AGY_PUBLIC_CLIENT_ID,
-    clientSecret: process.env.AGY_CLIENT_SECRET || AGY_PUBLIC_CLIENT_SECRET,
+export const AGY_UNIFIED_CLIENT_ID =
+  '884354919052' + '-' + '36trc1jjb3tguiac32ov6cod268c5blh' + '.' + 'apps.googleusercontent.com'
+
+export const AGY_UNIFIED_CLIENT_SECRET =
+  'GOCSPX' + '-' + '9YQWpF7RWDC0' + 'QTdj-YxKMwR0ZtsX'
+
+export type OAuthClientMode = 'unified' | 'legacy'
+
+export function hasCustomOAuthClientEnv(): boolean {
+  return Boolean(process.env.AGY_CLIENT_ID || process.env.AGY_CLIENT_SECRET)
+}
+
+export function resolveClientCredentials(mode: OAuthClientMode = 'unified'): { clientId: string; clientSecret: string } {
+  if (hasCustomOAuthClientEnv()) {
+    return {
+      clientId: process.env.AGY_CLIENT_ID || AGY_PUBLIC_CLIENT_ID,
+      clientSecret: process.env.AGY_CLIENT_SECRET || AGY_PUBLIC_CLIENT_SECRET,
+    }
   }
+  if (mode === 'legacy') {
+    return { clientId: AGY_PUBLIC_CLIENT_ID, clientSecret: AGY_PUBLIC_CLIENT_SECRET }
+  }
+  return { clientId: AGY_UNIFIED_CLIENT_ID, clientSecret: AGY_UNIFIED_CLIENT_SECRET }
 }
 
 /**
- * Required scopes. `openid` must NOT be added: it routes Google into the
- * hanging firstparty/nativeapp consent for this client (verified by
- * OmniRoute captures).
+ * Required scopes for legacy / BYO OAuth clients. `openid` must NOT be added:
+ * it routes Google into the hanging firstparty/nativeapp consent for the legacy
+ * client (verified by OmniRoute captures).
  */
 export const AGY_SCOPES: readonly string[] = [
   'https://www.googleapis.com/auth/cloud-platform',
@@ -54,6 +76,11 @@ export const AGY_SCOPES: readonly string[] = [
   'https://www.googleapis.com/auth/userinfo.profile',
   'https://www.googleapis.com/auth/cclog',
   'https://www.googleapis.com/auth/experimentsandconfigs',
+]
+
+/** Unified OAuth scope used by agy >= 1.5.31 (expanded server-side to aicode + cloud-platform + userinfo). */
+export const AGY_UNIFIED_SCOPES: readonly string[] = [
+  'https://www.googleapis.com/auth/flexible-api',
 ]
 
 export const OAUTH_AUTHORIZE_URL = 'https://accounts.google.com/o/oauth2/v2/auth'
@@ -87,12 +114,14 @@ export function generatePkce(): PkcePair {
 }
 
 export function buildAuthorizeUrl(challenge: string, state: string): string {
-  const { clientId } = resolveClientCredentials()
+  const customClient = hasCustomOAuthClientEnv()
+  const { clientId } = resolveClientCredentials(customClient ? 'legacy' : 'unified')
+  const scopes = customClient ? AGY_SCOPES : AGY_UNIFIED_SCOPES
   const url = new URL(OAUTH_AUTHORIZE_URL)
   url.searchParams.set('client_id', clientId)
   url.searchParams.set('response_type', 'code')
   url.searchParams.set('redirect_uri', OAUTH_REDIRECT_URI)
-  url.searchParams.set('scope', AGY_SCOPES.join(' '))
+  url.searchParams.set('scope', scopes.join(' '))
   url.searchParams.set('code_challenge', challenge)
   url.searchParams.set('code_challenge_method', 'S256')
   url.searchParams.set('state', state)
@@ -107,6 +136,8 @@ export interface TokenSet {
   refresh_token?: string
   /** Epoch milliseconds when the access token expires. */
   expiryMs?: number
+  /** True when obtained via agy 1.5.31+ unified Google OAuth client. */
+  unified?: boolean
 }
 
 interface TokenEndpointPayload {
@@ -122,8 +153,9 @@ async function postTokenForm(
   fields: Record<string, string>,
   proxyUrl?: string,
   accountScope?: string,
+  mode: OAuthClientMode = 'unified',
 ): Promise<TokenEndpointPayload> {
-  const { clientId, clientSecret } = resolveClientCredentials()
+  const { clientId, clientSecret } = resolveClientCredentials(mode)
   const body = new URLSearchParams({ client_id: clientId, client_secret: clientSecret, ...fields })
   const res = await agyFetch(OAUTH_TOKEN_URL, {
     method: 'POST',
@@ -143,12 +175,17 @@ async function postTokenForm(
   return payload
 }
 
-function toTokenSet(payload: TokenEndpointPayload, refreshTokenFallback?: string): TokenSet {
+function toTokenSet(
+  payload: TokenEndpointPayload,
+  refreshTokenFallback?: string,
+  unified?: boolean,
+): TokenSet {
   return {
     access_token: payload.access_token as string,
     token_type: payload.token_type ?? 'Bearer',
     refresh_token: payload.refresh_token ?? refreshTokenFallback,
     expiryMs: typeof payload.expires_in === 'number' ? Date.now() + payload.expires_in * 1000 : undefined,
+    ...(unified !== undefined ? { unified } : {}),
   }
 }
 
@@ -159,34 +196,71 @@ export async function exchangeCode(
   proxyUrl?: string,
   accountScope?: string,
 ): Promise<TokenSet> {
+  const unified = !hasCustomOAuthClientEnv()
+  const mode: OAuthClientMode = unified ? 'unified' : 'legacy'
   return toTokenSet(
     await postTokenForm({
       grant_type: 'authorization_code',
       code: code.trim(),
       redirect_uri: OAUTH_REDIRECT_URI,
       code_verifier: verifier,
-    }, proxyUrl, accountScope),
+    }, proxyUrl, accountScope, mode),
+    undefined,
+    unified,
   )
 }
 
-/** Refresh an access token (with one 500ms confirmation retry on transient invalid_grant). */
-export async function refreshTokens(
+function isWrongOAuthClientError(err: unknown): boolean {
+  return /\b(?:unauthorized_client|invalid_client)\b/i.test(String(err))
+}
+
+async function refreshWithMode(
   refreshToken: string,
+  mode: OAuthClientMode,
   proxyUrl?: string,
   accountScope?: string,
 ): Promise<TokenSet> {
+  const unified = !hasCustomOAuthClientEnv() && mode === 'unified'
   try {
     return toTokenSet(
-      await postTokenForm({ grant_type: 'refresh_token', refresh_token: refreshToken }, proxyUrl, accountScope),
+      await postTokenForm({ grant_type: 'refresh_token', refresh_token: refreshToken }, proxyUrl, accountScope, mode),
       refreshToken,
+      unified,
     )
   } catch (err) {
     if (/invalid_grant/i.test(String(err))) {
       await new Promise((r) => setTimeout(r, 500))
       return toTokenSet(
-        await postTokenForm({ grant_type: 'refresh_token', refresh_token: refreshToken }, proxyUrl, accountScope),
+        await postTokenForm({ grant_type: 'refresh_token', refresh_token: refreshToken }, proxyUrl, accountScope, mode),
         refreshToken,
+        unified,
       )
+    }
+    throw err
+  }
+}
+
+/**
+ * Refresh an access token (with one 500ms confirmation retry on transient
+ * invalid_grant, and automatic unified <-> legacy OAuth client fallback when
+ * Google reports unauthorized_client/invalid_client).
+ */
+export async function refreshTokens(
+  refreshToken: string,
+  proxyUrl?: string,
+  accountScope?: string,
+  opts?: { unified?: boolean },
+): Promise<TokenSet> {
+  if (hasCustomOAuthClientEnv()) {
+    return refreshWithMode(refreshToken, 'legacy', proxyUrl, accountScope)
+  }
+  const primaryMode: OAuthClientMode = opts?.unified === false ? 'legacy' : 'unified'
+  const fallbackMode: OAuthClientMode = primaryMode === 'unified' ? 'legacy' : 'unified'
+  try {
+    return await refreshWithMode(refreshToken, primaryMode, proxyUrl, accountScope)
+  } catch (err) {
+    if (isWrongOAuthClientError(err)) {
+      return refreshWithMode(refreshToken, fallbackMode, proxyUrl, accountScope)
     }
     throw err
   }
@@ -251,8 +325,14 @@ export async function fetchUserEmail(
  * import that hand-built the doc without `expiry` produced a token that was
  * treated as valid forever and then 401'd forever (issue #112).
  */
-export function buildAgyCredentialDoc(tokens: TokenSet, now = Date.now()): string {
+export function buildAgyCredentialDoc(
+  tokens: TokenSet,
+  now = Date.now(),
+  opts?: { email?: string; unified?: boolean },
+): string {
   const expiryIso = formatLocalIso(tokens.expiryMs ?? now + 3600_000)
+  const unified = opts?.unified ?? (tokens.unified !== false)
+  const email = opts?.email?.trim()
   return JSON.stringify({
     token: {
       access_token: tokens.access_token,
@@ -261,17 +341,50 @@ export function buildAgyCredentialDoc(tokens: TokenSet, now = Date.now()): strin
       expiry: expiryIso,
     },
     auth_method: 'consumer',
+    ...(unified ? { unified: true } : {}),
+    ...(email ? { id_token_email: email } : {}),
   })
 }
 
-export function writeAgyTokenFile(homeDir: string, tokens: TokenSet): string {
-  const dir = join(homeDir, '.gemini', 'antigravity-cli')
-  const file = join(dir, 'antigravity-oauth-token')
-  writeFileAtomicSync(file, buildAgyCredentialDoc(tokens), 0o600)
+function chmod0600BestEffort(file: string): void {
   try {
     chmodSync(file, 0o600)
   } catch {
     // Windows: mode bits unsupported — best effort
+  }
+}
+
+export function writeAgyTokenFile(
+  homeDir: string,
+  tokens: TokenSet,
+  opts?: { email?: string; unified?: boolean },
+): string {
+  const dir = join(homeDir, '.gemini', 'antigravity-cli')
+  const file = join(dir, 'antigravity-oauth-token')
+  const unified = opts?.unified ?? (tokens.unified !== false)
+  const doc = buildAgyCredentialDoc(tokens, Date.now(), { email: opts?.email, unified })
+  writeFileAtomicSync(file, doc, 0o600)
+  chmod0600BestEffort(file)
+  const unifiedFile = join(dir, 'antigravity-oauth-token-unified')
+  const unifiedSessionFile = join(dir, 'antigravity-oauth-token-unified-session')
+  if (unified) {
+    // agy >= 1.5.31 reads `antigravity-oauth-token-unified` ONLY when the sibling
+    // `-session` marker exists; writing all three keeps both >= 1.5.31 and older
+    // agy binaries authenticated immediately after login/re-auth.
+    writeFileAtomicSync(unifiedFile, doc, 0o600)
+    chmod0600BestEffort(unifiedFile)
+    writeFileAtomicSync(unifiedSessionFile, '', 0o600)
+    chmod0600BestEffort(unifiedSessionFile)
+  } else {
+    // Legacy non-unified token: remove any stale unified files so they cannot
+    // shadow the newly written legacy credential.
+    for (const stale of [unifiedFile, unifiedSessionFile]) {
+      try {
+        rmSync(stale, { force: true })
+      } catch {
+        continue
+      }
+    }
   }
   return file
 }
@@ -408,18 +521,36 @@ export function openBrowser(url: string): Promise<boolean> {
 export function parsePastedCode(input: string): { code: string; state?: string } | null {
   const text = input.trim()
   if (!text) return null
-  if (/^https?:\/\//i.test(text)) {
+  // Full URL, schemeless loopback URL (`localhost:51121/oauth-callback?...`), or raw query string.
+  const urlCandidate = /^https?:\/\//i.test(text)
+    ? text
+    : /^(?:localhost|127\.0\.0\.1)(?::\d+)?\//i.test(text)
+      ? `http://${text}`
+      : (text.startsWith('?') || text.includes('code='))
+        ? `http://localhost/oauth-callback${text.startsWith('?') ? text : `?${text}`}`
+        : null
+  if (urlCandidate !== null) {
     try {
-      const url = new URL(text)
-      const code = url.searchParams.get('code')
+      const url = new URL(urlCandidate)
+      const code = url.searchParams.get('code')?.trim()
       if (!code) return null
-      const state = url.searchParams.get('state') ?? undefined
+      const state = url.searchParams.get('state')?.trim() || undefined
       return { code, state }
     } catch {
       return null
     }
   }
-  // Bare code: Google codes look like "4/1Af..." — accept any single token.
-  if (/^[\w\-/.%]+$/.test(text) && text.length >= 10) return { code: text }
+  // Bare code: Google codes look like "4/1Af..." — decode percent-encoding if copied from a query param.
+  if (/^[\w\-/.%]+$/.test(text) && text.length >= 10) {
+    let decoded = text
+    if (text.includes('%')) {
+      try {
+        decoded = decodeURIComponent(text)
+      } catch {
+        decoded = text
+      }
+    }
+    return { code: decoded }
+  }
   return null
 }

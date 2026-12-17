@@ -152,9 +152,10 @@ export function reinstallAccountCredentialSlot(opts: {
   if (isVirtualNonOAuthAccountId(account.id)) return false
   const isPrimary = Boolean(account.systemHome || !account.dir)
   if (process.platform !== 'win32' || (!isPrimary && supportsSshIsolation(opts.version()))) return false
+  const legacyFile = account.dir ? join(account.dir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token') : ''
   const raw = isPrimary
     ? (readPrimaryCredential(pool.dir)?.raw ?? null)
-    : readAccountCredential(join(account.dir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), log)
+    : (readAccountCredential(legacyFile + '-unified', log) ?? readAccountCredential(legacyFile, log))
   if (raw === null || raw === '') return false
   const ok = reinstallCredential(
     raw,
