@@ -21,6 +21,7 @@ import type { RunOutcome } from '../../runtime/agy/process.ts'
 import { createAttemptRecorder, type AttemptDeps, type AttemptInput, type AttemptSlot } from '../../provider/attempt.ts'
 import type { AttemptFailure } from '../../provider/failure.ts'
 import { finalizeAttempt } from '../../provider/finalize.ts'
+import { IDLE_GRACE_NO_REPLY_NOTICE, recoverFinalReply } from '../../provider/idle-grace-reply.ts'
 import type { LiveQuotaFailoverState } from '../../provider/quota-failover.ts'
 import type { AcpProcess } from './client.ts'
 import type { AcpSessionPool } from './pool.ts'
@@ -42,6 +43,10 @@ export interface AcpPromptFlags {
 export const THINKING_ONLY_NO_REPLY_NOTICE =
   '⚠️ 模型本轮仅输出了思考过程，未返回正文答复或下一步工具调用（已自动尝试续写一次仍无正文）；请发送「继续」让其接着输出。\n'
   + '⚠️ The model ended after thinking without a visible reply or tool call (even after an automatic continue nudge) — send "Continue" to resume.\n'
+
+export const POST_TOOL_NO_REPLY_NOTICE =
+  '⚠️ 模型在完成工具调用后直接结束了本轮，未返回正文总结；如任务未完成请发送「继续」。\n'
+  + '⚠️ The model ended the turn right after tool calls without a final text summary — send "Continue" if more work is needed.\n'
 
 /**
  * True when an ACP prompt ended with either an empty thinking-only turn (no
@@ -68,38 +73,94 @@ export function shouldSelfHealAcpResult(
 }
 
 /**
- * If a non-aux turn still ends cleanly (`ok: true`) after thinking with no
- * visible text in its trailing span, emit a visible notice so the user never
- * sees a silent `completed` turn.
+ * Guard against silent empty completions (`content: []` + `completed`):
+ *  1. Try recovering an unstreamed final `PLANNER_RESPONSE` from agy's transcript.
+ *  2. If the ACP process died mid-turn without delivering a trailing reply, throw
+ *     so DSH surfaces a visible error instead of marking the turn `completed`.
+ *  3. Otherwise, if a non-aux turn still ended cleanly without trailing visible
+ *     text (after thinking, after tools, or after an async-hold timeout), emit a
+ *     visible notice step so the user always sees feedback.
  */
 export function applyThinkingOnlyNoReplyFallback(
   rec: RunRecording,
   resEv: AgyEvent,
   opts: {
     sid: string
+    accountHome?: string
     isAux?: boolean
     cancelled?: boolean
+    aborted?: boolean
     quotaCancelled?: boolean
     scheduleReleased?: boolean
+    holdTimedOut?: boolean
+    holdSteerYield?: boolean
+    procAlive?: boolean
+    procExited?: boolean
     flags: AcpPromptFlags
     onEvent?: (ev: AgyEvent) => void
+    onRecovered?: () => void
   },
 ): AgyEvent {
-  if (opts.isAux || opts.cancelled || opts.quotaCancelled || opts.scheduleReleased) return resEv
+  if (opts.isAux || opts.cancelled || opts.aborted || opts.quotaCancelled || opts.scheduleReleased) return resEv
   if (resEv.kind !== 'result' || !resEv.ok) return resEv
-  if (opts.flags.trailingSawThinking !== true || opts.flags.trailingSawText !== false) return resEv
+  if (opts.flags.trailingSawText !== false) return resEv
+
+  // 1. Recover any unstreamed final assistant reply written to agy's transcript.
+  if (opts.sid !== '') {
+    const recovered = recoverFinalReply(opts.sid, opts.accountHome).trim()
+    if (recovered !== '' && !resEv.response.includes(recovered)) {
+      const stepEv: AgyEvent = {
+        kind: 'step',
+        stepKey: 'acp-transcript-recovered',
+        stepKind: 'text',
+        text: recovered,
+        state: 'DONE',
+        conversationId: opts.sid,
+        raw: {},
+      }
+      rec.append(stepEv)
+      opts.onEvent?.(stepEv)
+      opts.onRecovered?.()
+      const nextResp = resEv.response.trim() === '' ? recovered : `${resEv.response}\n\n${recovered}`
+      return { ...resEv, response: nextResp }
+    }
+  }
+
+  // 2. If the agy acp process died mid-turn after emitting output, fail loudly instead of blank `completed`.
+  if (opts.flags.sawRealOutput && (opts.procAlive === false || opts.procExited === true)) {
+    throw new Error('ACP process exited mid-turn before delivering a final response')
+  }
+
+  if (opts.holdSteerYield) return resEv
+
+  // 3. Emit a visible fallback notice instead of a silent empty final span.
+  let stepKey = ''
+  let notice = ''
+  if (opts.flags.trailingSawThinking === true) {
+    stepKey = 'acp-thinking-only-notice'
+    notice = THINKING_ONLY_NO_REPLY_NOTICE
+  } else if (opts.holdTimedOut === true) {
+    stepKey = 'acp-hold-timeout-notice'
+    notice = IDLE_GRACE_NO_REPLY_NOTICE
+  } else if (opts.flags.sawTools === true) {
+    stepKey = 'acp-post-tool-no-reply-notice'
+    notice = POST_TOOL_NO_REPLY_NOTICE
+  } else {
+    return resEv
+  }
+
   const stepEv: AgyEvent = {
     kind: 'step',
-    stepKey: 'acp-thinking-only-notice',
+    stepKey,
     stepKind: 'text',
-    text: THINKING_ONLY_NO_REPLY_NOTICE,
+    text: notice,
     state: 'DONE',
     conversationId: opts.sid,
     raw: {},
   }
   rec.append(stepEv)
   opts.onEvent?.(stepEv)
-  return resEv.response.trim() === '' ? { ...resEv, response: THINKING_ONLY_NO_REPLY_NOTICE } : resEv
+  return resEv.response.trim() === '' ? { ...resEv, response: notice } : resEv
 }
 
 export const MAX_ACP_MID_TURN_TRANSIENT_RETRIES = 2

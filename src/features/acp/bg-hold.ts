@@ -55,7 +55,7 @@ export interface HoldProcLike {
 }
 
 export interface HoldPoolLike {
-  retainSession?(acpSessionId: string, sessionKey?: string): () => void
+  retainSession?(acpSessionId: string, sessionKey?: string, opts?: { foreground?: boolean }): () => void
 }
 
 export interface HoldLoopOptions {
@@ -90,6 +90,47 @@ export interface HoldLoopOptions {
   now?: (() => number) | undefined
 }
 
+function flushHoldState(opts: Pick<HoldLoopOptions, 'flushBannerGate' | 'subTrackerFlush' | 'flushTranscriptUsage' | 'tracker'>): void {
+  opts.flushBannerGate()
+  opts.subTrackerFlush?.()
+  opts.flushTranscriptUsage()
+  opts.tracker.refreshFromDisk()
+}
+
+function flushHoldExitReply(
+  opts: Pick<HoldLoopOptions, 'flushBannerGate' | 'subTrackerFlush' | 'flushTranscriptUsage' | 'tracker' | 'emitSyntheticText'>,
+  waveStartSeq: number,
+  continuations: number,
+  sawAutonomousTextChunk: boolean,
+): boolean {
+  flushHoldState(opts)
+  if (sawAutonomousTextChunk || !opts.tracker.sawNewFinalPlannerSince(waveStartSeq)) return sawAutonomousTextChunk
+  const synthetic = opts.tracker.latestPlannerContent().trim()
+  if (synthetic === '') return sawAutonomousTextChunk
+  opts.emitSyntheticText(`acp-hold-reply-${continuations + 1}`, synthetic)
+  return true
+}
+
+function shouldStopAfterContinuation(
+  opts: Pick<HoldLoopOptions, 'isCancelled' | 'signal' | 'hasPendingHumanSteer' | 'tracker'>,
+  steerTriggered: boolean,
+  currentResult: Record<string, unknown>,
+  nowMs: number,
+): boolean {
+  return (
+    opts.isCancelled() ||
+    Boolean(opts.signal?.aborted) ||
+    steerTriggered ||
+    Boolean(opts.hasPendingHumanSteer?.()) ||
+    currentResult._agyScheduleRelease === true ||
+    currentResult.stopReason === 'error' ||
+    currentResult.stopReason === 'refusal' ||
+    currentResult.stopReason === 'cancelled' ||
+    currentResult.stopReason === 'canceled' ||
+    !opts.tracker.shouldHold(nowMs)
+  )
+}
+
 /**
  * Keep an ACP turn open after an early `end_turn` whenever non-daemon async work
  * (`task-NNN`, spawned subagent, `swarm`/`swarm_wait`, or un-released schedule)
@@ -102,7 +143,7 @@ export async function holdAcpAsyncTurnIfNeeded(opts: HoldLoopOptions): Promise<R
   if (!opts.tracker.shouldHold(now())) return opts.initialResult
   if (opts.hasPendingHumanSteer?.()) {
     opts.log?.('acp: skipping async hold — pending human steer in next-step inbox')
-    return opts.initialResult
+    return { ...opts.initialResult, _agyHoldSteerYield: true }
   }
 
   const pendingDesc = opts.tracker.describePending()
@@ -114,7 +155,7 @@ export async function holdAcpAsyncTurnIfNeeded(opts: HoldLoopOptions): Promise<R
   bumpStreamWave(opts.streamState)
   opts.tracker.markHoldEntered(opts.streamState.accumulatedText)
 
-  const releasePin = opts.pool?.retainSession?.(opts.sid, opts.sessionKey)
+  const releasePin = opts.pool?.retainSession?.(opts.sid, opts.sessionKey, { foreground: true })
   if (releasePin && opts.onReleasePin) opts.onReleasePin(releasePin)
   let currentResult = opts.initialResult
   let procExited = !opts.proc.isAlive()
@@ -216,12 +257,6 @@ export async function holdAcpAsyncTurnIfNeeded(opts: HoldLoopOptions): Promise<R
     steerTriggered = true
     wakeLoop()
   })
-  const flushForEarlyYield = (): void => {
-    opts.flushBannerGate()
-    opts.subTrackerFlush?.()
-    opts.flushTranscriptUsage()
-    opts.tracker.refreshFromDisk()
-  }
   subscribe()
 
   try {
@@ -236,11 +271,15 @@ export async function holdAcpAsyncTurnIfNeeded(opts: HoldLoopOptions): Promise<R
       }
       if (opts.isCancelled()) return currentResult
       if (steerTriggered || opts.hasPendingHumanSteer?.()) {
-        flushForEarlyYield()
+        flushHoldState(opts)
         opts.log?.('acp: yielding async hold early for pending human steer (next-step)')
-        return currentResult
+        return { ...currentResult, _agyHoldSteerYield: true }
       }
-      if (procExited || !opts.proc.isAlive()) break
+      if (procExited || !opts.proc.isAlive()) {
+        sawAutonomousTextChunk = flushHoldExitReply(opts, waveStartSeq, continuations, sawAutonomousTextChunk)
+        opts.log?.('acp: async hold ended because agy acp process exited')
+        return { ...currentResult, _agyProcExited: true }
+      }
       const qfErr = opts.hasQuotaFailover()
       if (qfErr !== null) throw new Error(qfErr)
 
@@ -250,8 +289,9 @@ export async function holdAcpAsyncTurnIfNeeded(opts: HoldLoopOptions): Promise<R
 
       const ts = now()
       if ((opts.maxTurnMs > 0 && ts - opts.startedAt >= opts.maxTurnMs) || (effectiveIdleMs > 0 && ts - lastActivityAt >= effectiveIdleMs)) {
+        sawAutonomousTextChunk = flushHoldExitReply(opts, waveStartSeq, continuations, sawAutonomousTextChunk)
         opts.log?.('acp: async hold reached idle/turn cap; settling turn')
-        break
+        return { ...currentResult, _agyHoldTimedOut: true }
       }
 
       if (autonomousActive) {
@@ -271,10 +311,7 @@ export async function holdAcpAsyncTurnIfNeeded(opts: HoldLoopOptions): Promise<R
           !sawAutonomousTextSinceTool &&
           quietFor >= timing.autonomousTextQuietMs
         if (transcriptDone || acpDone || silentWaveDone) {
-          opts.flushBannerGate()
-          opts.subTrackerFlush?.()
-          opts.flushTranscriptUsage()
-          opts.tracker.refreshFromDisk()
+          flushHoldState(opts)
           if (silentWaveDone && !opts.tracker.sawNewFinalPlannerSince(waveStartSeq)) {
             autonomousActive = false
             openAutonomousTools.clear()
@@ -320,11 +357,15 @@ export async function holdAcpAsyncTurnIfNeeded(opts: HoldLoopOptions): Promise<R
           autonomousActive = true
           lastAutonomousUpdateAt = ts
         } else if (ts - completedWaitSince >= timing.nativeWakeGraceMs) {
-          if (continuations >= timing.maxContinuations) break
+          if (continuations >= timing.maxContinuations) {
+            sawAutonomousTextChunk = flushHoldExitReply(opts, waveStartSeq, continuations, sawAutonomousTextChunk)
+            opts.log?.('acp: async hold reached max continuations; settling turn')
+            return { ...currentResult, _agyHoldTimedOut: true }
+          }
           if (steerTriggered || opts.hasPendingHumanSteer?.()) {
-            flushForEarlyYield()
+            flushHoldState(opts)
             opts.log?.('acp: yielding async hold early for pending human steer (next-step)')
-            return currentResult
+            return { ...currentResult, _agyHoldSteerYield: true }
           }
           continuations += 1
           const summary = opts.tracker.consumeCompletedSummary()
@@ -344,23 +385,9 @@ export async function holdAcpAsyncTurnIfNeeded(opts: HoldLoopOptions): Promise<R
           } finally {
             subscribe()
           }
-          opts.flushBannerGate()
-          opts.subTrackerFlush?.()
-          opts.flushTranscriptUsage()
-          opts.tracker.refreshFromDisk()
+          flushHoldState(opts)
           opts.tracker.finishAutonomousWave(true)
-          if (
-            opts.isCancelled() ||
-            opts.signal?.aborted ||
-            steerTriggered ||
-            opts.hasPendingHumanSteer?.() ||
-            currentResult._agyScheduleRelease === true ||
-            currentResult.stopReason === 'error' ||
-            currentResult.stopReason === 'refusal' ||
-            currentResult.stopReason === 'cancelled' ||
-            currentResult.stopReason === 'canceled' ||
-            !opts.tracker.shouldHold(now())
-          ) {
+          if (shouldStopAfterContinuation(opts, steerTriggered, currentResult, now())) {
             return currentResult
           }
           waveStartSeq = opts.tracker.beginAutonomousWave()

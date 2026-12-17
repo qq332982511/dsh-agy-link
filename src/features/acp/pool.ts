@@ -15,10 +15,11 @@ import type {
   AcpDrainExpiredInfo,
   AcpDrainSession,
   AcpPoolOptions,
+  AcpPoolStatus,
   DrainingEntry,
   RetainedSession,
 } from './pool-types.ts'
-export type { AcpDrainClosedInfo, AcpDrainExpiredInfo, AcpDrainSession, AcpPoolOptions } from './pool-types.ts'
+export type { AcpDrainClosedInfo, AcpDrainExpiredInfo, AcpDrainSession, AcpPoolOptions, AcpPoolStatus } from './pool-types.ts'
 
 /** Default grace window before a draining process is force-closed. */
 const DEFAULT_DRAIN_MS = 10 * 60_000
@@ -178,7 +179,7 @@ export class AcpSessionPool {
       const victim = this.procs.get(victimKey)
       if (!victim) break
       this.procs.delete(victimKey)
-      if (this.hasProtectedSession(victim)) {
+      if (this.hasProtectedSession(victim) || this.isProcForegroundActive(victim)) {
         this.drain(victimKey, victim, 'capacity')
       } else {
         this.closeProc(victim, false)
@@ -281,7 +282,7 @@ export class AcpSessionPool {
     let evicted = 0
     for (const [k, p] of [...this.procs.entries()]) {
       if (!match(k)) continue
-      if (this.hasProtectedSession(p)) this.drain(k, p, reason)
+      if (this.hasProtectedSession(p) || this.isProcForegroundActive(p)) this.drain(k, p, reason)
       else {
         this.procs.delete(k)
         this.closeProc(p, false)
@@ -337,14 +338,16 @@ export class AcpSessionPool {
    * `sessionKey` is the DSH session the user sees; drain notices need it
    * because the agy session id means nothing to the transcript service.
    */
-  retainSession(acpSessionId: string, sessionKey = ''): () => void {
+  retainSession(acpSessionId: string, sessionKey = '', opts?: { foreground?: boolean }): () => void {
     if (acpSessionId === '') return () => {}
+    const fg = opts?.foreground === true
     const cur = this.retainedSessions.get(acpSessionId)
     if (cur) {
       cur.count += 1
+      if (fg) cur.foregroundCount = (cur.foregroundCount ?? 0) + 1
       if (sessionKey !== '' && cur.sessionKey === '') cur.sessionKey = sessionKey
     } else {
-      this.retainedSessions.set(acpSessionId, { acpSessionId, sessionKey, count: 1 })
+      this.retainedSessions.set(acpSessionId, { acpSessionId, sessionKey, count: 1, ...(fg ? { foregroundCount: 1 } : {}) })
     }
     let released = false
     return () => {
@@ -352,6 +355,7 @@ export class AcpSessionPool {
       released = true
       const live = this.retainedSessions.get(acpSessionId)
       if (live) {
+        if (fg && (live.foregroundCount ?? 0) > 0) live.foregroundCount = (live.foregroundCount ?? 1) - 1
         if (live.count <= 1) this.retainedSessions.delete(acpSessionId)
         else live.count -= 1
       }
@@ -379,14 +383,19 @@ export class AcpSessionPool {
     return this.hasRetainedSession(proc) || this.activeWork.hasProtectedSession(proc, now)
   }
 
-  private hasRetainedSession(proc: AcpProcess): boolean {
+  private hasRetainedSession(proc: AcpProcess, foregroundOnly = false): boolean {
     if (this.retainedSessions.size === 0) return false
     const fn = (proc as unknown as { hasOpenSession?: (sid: string) => boolean }).hasOpenSession
     if (typeof fn !== 'function') return false
-    for (const sid of this.retainedSessions.keys()) {
+    for (const [sid, info] of this.retainedSessions) {
+      if (foregroundOnly && (info.foregroundCount ?? 0) <= 0) continue
       if (proc.hasOpenSession(sid)) return true
     }
     return false
+  }
+
+  private isProcForegroundActive(proc: AcpProcess): boolean {
+    return proc.isBusy === true || proc.hasActivePrompt?.() === true || this.hasRetainedSession(proc, true)
   }
 
   /** Retained sessions that still have an open session on `proc`. */
@@ -412,13 +421,18 @@ export class AcpSessionPool {
         this.draining.delete(id)
         continue
       }
-      if (!this.hasProtectedSession(entry.proc, now) && entry.proc.hasActivePrompt?.() !== true) {
+      const fgActive = this.isProcForegroundActive(entry.proc)
+      if (!this.hasProtectedSession(entry.proc, now) && !fgActive) {
         this.draining.delete(id)
         const targets = entry.sessions
         this.closeProc(entry.proc, false)
         this.opts.log?.(`[acp-pool] closed drained ${entry.key} — no background work left`)
         this.fireDrainClosed([entry.key], targets, entry.reason, false)
         closed++
+      } else if (fgActive) {
+        // Never kill a draining process while a foreground turn/hold is still active; drain TTL counts down after it settles.
+        entry.proc.lastUsedAt = now
+        entry.deadline = Math.max(entry.deadline, now + this.drainBudgetMs())
       } else if (now >= entry.deadline) {
         this.draining.delete(id)
         const targets = entry.sessions
@@ -475,9 +489,9 @@ export class AcpSessionPool {
     return evicted
   }
 
-  /** Stop routing new turns to `proc`; drain while sibling prompts run, else discard immediately. */
+  /** Stop routing new turns to `proc`; drain while sibling prompts or protected sessions run, else discard immediately. */
   retireProcess(proc: AcpProcess, reason = 'retire'): void {
-    if (proc.isAlive() && proc.hasActivePrompt?.() === true) {
+    if (proc.isAlive() && (this.isProcForegroundActive(proc) || this.hasProtectedSession(proc))) {
       for (const entry of this.draining.values()) if (entry.proc === proc) return
       let procKey = 'retired'
       for (const [k, p] of this.procs) if (p === proc) { procKey = k; break }
@@ -524,21 +538,7 @@ export class AcpSessionPool {
   /** Record that the primary credential was re-asserted into the slot. */
   noteSlotRecovery(at = Date.now()): void { this.lastSlotRecoveryAt = at }
 
-  status(): {
-    activeProcesses: number
-    sessions: number
-    keys: readonly string[]
-    drainingProcesses: number
-    drainingKeys: readonly string[]
-    /** `agy acp` children this host spawned that the pool no longer owns. */
-    strayProcesses: number
-    strayPids: readonly number[]
-    /** Total strays killed since pool creation. */
-    reapedStrays: number
-    slotOverwriteDetectedCount: number
-    lastSlotRecoveryAt: number | null
-    availableCommands?: readonly import('./protocol.ts').AvailableCommand[]
-  } {
+  status(): AcpPoolStatus {
     let sessions = 0
     const keys: string[] = []
     const cmdMap = new Map<string, import('./protocol.ts').AvailableCommand>()

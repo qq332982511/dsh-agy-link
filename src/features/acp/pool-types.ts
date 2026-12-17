@@ -79,4 +79,22 @@ export interface RetainedSession {
   acpSessionId: string
   sessionKey: string
   count: number
+  /** Active foreground in-turn holds (e.g. bg-hold); never expired by background drain TTL. */
+  foregroundCount?: number
+}
+
+export type AcpPoolStatus = {
+  activeProcesses: number
+  sessions: number
+  keys: readonly string[]
+  drainingProcesses: number
+  drainingKeys: readonly string[]
+  /** `agy acp` children this host spawned that the pool no longer owns. */
+  strayProcesses: number
+  strayPids: readonly number[]
+  /** Total strays killed since pool creation. */
+  reapedStrays: number
+  slotOverwriteDetectedCount: number
+  lastSlotRecoveryAt: number | null
+  availableCommands?: readonly import('./protocol.ts').AvailableCommand[]
 }

@@ -334,21 +334,16 @@ async function runAcpPrompt(opts: {
       throw new Error(`ACP prompt ended with upstream error banner: ${firstLine(danglingBanner)}`)
     }
     const finalResEv = applyThinkingOnlyNoReplyFallback(recorder.rec, resEv, {
-      sid, isAux: input.isAux, cancelled: isCancelled(), quotaCancelled,
-      scheduleReleased: result._agyScheduleRelease === true, flags: readFlags(),
-      ...(input.agyOnEvent ? { onEvent: input.agyOnEvent } : {}),
+      sid, isAux: input.isAux, cancelled: isCancelled(), aborted: Boolean(input.signal?.aborted), quotaCancelled,
+      scheduleReleased: result._agyScheduleRelease === true, holdTimedOut: result._agyHoldTimedOut === true, holdSteerYield: result._agyHoldSteerYield === true,
+      procAlive: proc.isAlive(), procExited: result._agyProcExited === true, flags: readFlags(), onRecovered: () => { sawRealOutput = true; sawText = true; trailingSawText = true },
+      ...(recorder.rec.accountHome === undefined ? {} : { accountHome: recorder.rec.accountHome }), ...(input.agyOnEvent ? { onEvent: input.agyOnEvent } : {}),
     })
-    recorder.rec.append(finalResEv)
-    input.agyOnEvent?.(finalResEv)
+    recorder.rec.append(finalResEv); input.agyOnEvent?.(finalResEv)
     const textOnly = streamState.accumulatedText.trim()
-    if (!sawRealOutput) {
-      if (danglingBanner !== null) failedBanner = danglingBanner
-      throw new Error(buildEmptyAcpTurnMessage(roundStderr(), roundLog(), textOnly))
-    }
+    if (!sawRealOutput) { if (danglingBanner !== null) failedBanner = danglingBanner; throw new Error(buildEmptyAcpTurnMessage(roundStderr(), roundLog(), textOnly)) }
     return buildAcpPromptOutcome(null, startedAt, roundStderr(), quotaCtrl.cooledFamilies(), {
-      ...(resolvedInTurn ? { resolvedInTurn } : {}),
-      ...(releaseHoldPin ? { releaseHoldPin } : {}),
-      ...(result._agyScheduleRelease === true ? { scheduleReleased: true } : {}),
+      ...(resolvedInTurn ? { resolvedInTurn } : {}), ...(releaseHoldPin ? { releaseHoldPin } : {}), ...(result._agyScheduleRelease === true ? { scheduleReleased: true } : {}),
     })
   } catch (err) {
     subTracker?.flush()
