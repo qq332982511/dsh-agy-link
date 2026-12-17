@@ -58,6 +58,7 @@ export interface CliQuotaDeps {
   bin: () => string | null
   viaCli: () => boolean
   preemptAutoUpdate: () => boolean
+  resolveVersion?: () => Promise<string | null>
   syncSlot?: () => boolean
   log: (msg: string) => void
 }
@@ -66,14 +67,16 @@ export function buildCliQuotaDeps(opts: {
   bin: () => string | null
   viaCli: () => boolean
   preemptAutoUpdate: () => boolean
+  resolveVersion?: () => Promise<string | null>
   poolDir: () => string
   respectExternalSignIn?: () => boolean
   log: (msg: string) => void
 }): CliQuotaDeps {
-  const base = {
+  const base: CliQuotaDeps = {
     bin: opts.bin,
     viaCli: opts.viaCli,
     preemptAutoUpdate: opts.preemptAutoUpdate,
+    ...(opts.resolveVersion === undefined ? {} : { resolveVersion: opts.resolveVersion }),
     log: opts.log,
   }
   // Other platforms have no slot: agy reads the token document itself, which the

@@ -93,10 +93,23 @@ async function refreshAccountQuotaViaRest(
     if (info?.email) email = info.email
   }
 
+  const prevUnavailReason = account.quotaUnavailable?.reason
   const modelsCatalog = buildModelsCatalog(discovered, userQuota)
   const { currentUnavailReason, summaryAuthoritative } = applyRestSummaryStatus(
     deps, account, summary, modelsCatalog, suppressSummary, now,
   )
+  // If REST just discovered 403 no_summary_access (e.g. unified AICode account whose
+  // pre-REST CLI gate was skipped before version/reason was known), retry CLI once
+  // before falling back to partial model-only quotas (which lack weekly limits).
+  if (
+    currentUnavailReason === 'no_summary_access' &&
+    prevUnavailReason !== 'no_summary_access' &&
+    deps.shouldUseCli()
+  ) {
+    const refreshedAcc = deps.pool.getAccounts().find((a) => a.id === account.id) ?? account
+    const cliRetry = await tryRefreshViaCli(deps, refreshedAcc, email, force)
+    if (cliRetry.handled) return cliRetry.quotas
+  }
 
   if (!summary && Object.keys(modelsCatalog).length === 0) return null
 

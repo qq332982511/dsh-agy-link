@@ -130,10 +130,11 @@ function wirePoolAndAccountRuntime(opts: {
   getConfig: () => PluginConfig
   bin: () => string | null
   version: () => string | null
+  resolveVersion: () => Promise<string | null>
   log: (msg: string, level?: 'info' | 'warn') => void
   notifyPicker: () => void
 }) {
-  const { ctx, getConfig, bin, version, log, notifyPicker } = opts
+  const { ctx, getConfig, bin, version, resolveVersion, log, notifyPicker } = opts
   const store = new SessionStore(join(stateDir(), 'sessions.json'))
   const routingBus = new RoutingChangeBus()
   const pool = new AccountPoolManager()
@@ -157,7 +158,7 @@ function wirePoolAndAccountRuntime(opts: {
   const quota = new QuotaService(pool, () => getConfig().proxyUrl || detectSystemProxy() || '', version, {
     ...buildCliQuotaDeps({
       bin, viaCli: () => getConfig().quotaViaCli, preemptAutoUpdate: () => getConfig().suppressAgyAutoUpdate,
-      poolDir: () => pool.dir, respectExternalSignIn: () => getConfig().respectExternalSignIn, log,
+      resolveVersion, poolDir: () => pool.dir, respectExternalSignIn: () => getConfig().respectExternalSignIn, log,
     }),
     respectExternalSignIn: () => getConfig().respectExternalSignIn,
   })
@@ -226,7 +227,7 @@ export function createHostServices(ctx: Context, entryConfig: Record<string, unk
   const { log, state, getConfig, notifyPicker, bin, version, status, resolveVersion } = createCoreHostHelpers(ctx, entryConfig, () => {
     core.bridgeState.bridge?.noteToolsChanged()
   })
-  const core = wirePoolAndAccountRuntime({ ctx, getConfig, bin, version, log, notifyPicker })
+  const core = wirePoolAndAccountRuntime({ ctx, getConfig, bin, version, resolveVersion, log, notifyPicker })
   const { store, routingBus, pool, geminiKeys, gateway, quota, catalog, sessionsSvc, appendRecordTo, appendPluginRecordTo, appendAcpNotice, bridgeState, askBridgeState, ecosystem, acpPool, poolAuth, isArchived } = core
 
   let adapterRef: AgyAdapter | null = null

@@ -134,6 +134,7 @@ export class QuotaService {
       bin?: () => string | null
       preemptAutoUpdate?: () => boolean
       viaCli?: () => boolean
+      resolveVersion?: () => Promise<string | null>
       forceStaggerMs?: () => number
       /** Same-egress parallelism for a manual sweep (default 2; tests use 1). */
       forceConcurrency?: () => number
@@ -214,6 +215,7 @@ export class QuotaService {
       account,
       bin: this.cliDeps.bin?.(),
       agyVersion: this.agyVersion(),
+      resolveAgyVersion: this.cliDeps.resolveVersion,
       env: buildAgyEnvWithProxy({ account, proxy: pickProxy(account.proxyUrl, this.globalProxy()) }),
       preemptAutoUpdate: this.cliDeps.preemptAutoUpdate?.(),
       poolDir: this.pool.dir,
@@ -222,8 +224,8 @@ export class QuotaService {
     }
   }
 
-  private readCliUsageDetail(account: ManagedAccount) {
-    return probeCliUsageWithGate({ ...this.cliGateBase(account), skipUntil: this.cliUsageSkipUntil })
+  private readCliUsageDetail(account: ManagedAccount, force = false) {
+    return probeCliUsageWithGate({ ...this.cliGateBase(account), force, skipUntil: this.cliUsageSkipUntil })
   }
 
   /** Refresh live AI Credits balance for `account` via `agy -p /credits`. */
@@ -510,8 +512,8 @@ export class QuotaService {
     const deps: QuotaRefreshDeps = {
       pool: this.pool,
       shouldUseCli: () => this.cliDeps.viaCli?.() !== false,
-      readCliUsageFamilies: async (a) => {
-        const detail = await this.readCliUsageDetail(a)
+      readCliUsageFamilies: async (a, isForce) => {
+        const detail = await this.readCliUsageDetail(a, isForce)
         if (!detail) return null
         cliGroups = detail.groups
         cliAuthoritative = detail.authoritative

@@ -181,6 +181,7 @@ export interface ProbeCliPlanTierDeps {
   account: ManagedAccount
   bin: string | null | undefined
   agyVersion: string | null
+  resolveAgyVersion?: () => Promise<string | null>
   env: NodeJS.ProcessEnv
   preemptAutoUpdate: boolean
   skipUntil: Map<string, number>
@@ -204,6 +205,7 @@ export async function probeCliPlanTierWithGate(deps: ProbeCliPlanTierDeps): Prom
     account: deps.account,
     bin: deps.bin,
     agyVersion: deps.agyVersion,
+    resolveAgyVersion: deps.resolveAgyVersion,
     holder: 'acp-tier-probe',
     skipUntil: deps.skipUntil,
     poolDir: deps.poolDir,

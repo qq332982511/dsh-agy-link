@@ -77,11 +77,12 @@ export interface QuotaTokenDeps {
  * Parse a go-keyring payload (optionally "go-keyring-base64:" prefixed) into
  * a normalized StoredToken. Shared by the macOS and Linux keyring readers.
  */
-export function parseGoKeyringPayload(raw: string): StoredToken | null {
+export function parseGoKeyringPayload(raw: string, unified?: boolean): StoredToken | null {
   try {
     const parsed = JSON.parse(unwrapGoKeyringPayload(raw)) as Record<string, unknown>
     const tok = normalizeStoredToken(parsed)
-    return tok && (tok.accessToken || tok.refreshToken) ? tok : null
+    if (!tok || (!tok.accessToken && !tok.refreshToken)) return null
+    return unified === true ? { ...tok, unified: true } : tok
   } catch {
     return null
   }
@@ -112,7 +113,7 @@ export async function readLinuxSecretToken(): Promise<StoredToken | null> {
     try {
       const raw = (await execFileT('secret-tool', ['lookup', 'service', 'gemini', 'username', user], 3000)).trim()
       if (raw) {
-        const tok = parseGoKeyringPayload(raw)
+        const tok = parseGoKeyringPayload(raw, user === 'antigravity-unified')
         if (tok) return tok
       }
     } catch {
@@ -163,7 +164,7 @@ export async function readMacKeychainToken(): Promise<StoredToken | null> {
       if (targetKc) args.push(targetKc)
       const raw = (await execFileT('security', args, 3000)).trim()
       if (raw) {
-        const tok = parseGoKeyringPayload(raw)
+        const tok = parseGoKeyringPayload(raw, user === 'antigravity-unified')
         if (tok) return tok
       }
     } catch {
@@ -180,7 +181,7 @@ export async function readWindowsCredentialToken(): Promise<StoredToken | null> 
     try {
       const raw = await readWindowsCredentialRawAsync(target)
       if (!raw || isNonConsumerCredential(raw)) continue
-      const tok = parseGoKeyringPayload(raw)
+      const tok = parseGoKeyringPayload(raw, target.endsWith('-unified'))
       if (tok) return tok
     } catch {
       continue
@@ -258,7 +259,7 @@ export async function getStoredToken(
         const content = isSys ? (existsSync(file) ? readFileSync(file, 'utf8') : null) : readAccountCredential(file)
         if (content === null) continue
         const tok = normalizeStoredToken(JSON.parse(content) as Record<string, unknown>)
-        if (tok && (tok.accessToken || tok.refreshToken)) return tok
+        if (tok && (tok.accessToken || tok.refreshToken)) return file.endsWith('-unified') ? { ...tok, unified: true } : tok
       } catch {
         // corrupted disk file — try next candidate
       }
