@@ -26,6 +26,7 @@ export const EXPECTED_ROUTES: ReadonlyArray<readonly [kind: string, path: string
   ['exact', '/plugins/agy-link/auth'],
   ['exact', '/plugins/agy-link/auth-code'],
   ['exact', '/plugins/agy-link/auth-cancel'],
+  ['exact', '/plugins/agy-link/clash'],
   ['exact', '/plugins/agy-link/mermaid.min.js'],
   ['exact', '/plugins/agy-link/pool'],
   ['exact', '/plugins/agy-link/pool/begin-add'],

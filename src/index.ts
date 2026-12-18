@@ -49,6 +49,7 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
   ctx.effect(() => () => stopBootMaintenance())
 
   mountBootProbes(ctx, services)
+  void services.clash.startIfEnabled().catch(() => undefined)
 
   const syncAdapterRegistration = createAdapterSync(ctx, services)
   syncAdapterRegistration()
@@ -99,6 +100,7 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
     services.translationWorkers?.dispose()
     services.btw.dispose()
     acpPool.dispose()
+    services.clash.dispose()
     auth.dispose()
     void poolAuth.cancel()
     tools.disposeTools()

@@ -12,12 +12,14 @@ import { BackgroundWakeWatcher } from '../features/background/watcher.ts'
 import { EcosystemService } from '../features/ecosystem/index.ts'
 import { AccountQuotaRefresher } from '../features/quota/freshness.ts'
 import { supportsSshIsolation } from '../runtime/agy/env.ts'
-import { buildAgyEnv, setGatewayCredentialsReader, setGeminiApiKeyReader, setGeminiKeyCredentialsReader } from '../runtime/net/account-env.ts'
+import { buildAgyEnv, setClashProxyUrlReader, setGatewayCredentialsReader, setGeminiApiKeyReader, setGeminiKeyCredentialsReader } from '../runtime/net/account-env.ts'
 import type { AgyAdapter } from './adapter.ts'
 import { AuthHelper } from './auth.ts'
 import { BridgeSteps } from './bridge-steps.ts'
+import { ClashProxyManager } from './clash-manager.ts'
 import { createCachedConfigResolver } from './config-cache.ts'
 import { readAccountCredential } from './credential-backup.ts'
+import { closeProxyAgents } from './net.ts'
 import { collectSessionCwds, readSessionImage, resolveSessionGoal } from './dsh-session-bridge.ts'
 import { createEffortUnsupportedStore } from './effort-unsupported-store.ts'
 import { LlmGatewayManager } from './gateway-store.ts'
@@ -140,6 +142,7 @@ function wirePoolAndAccountRuntime(opts: {
   const pool = new AccountPoolManager()
   const geminiKeys = new GeminiKeyPoolManager()
   const gateway = new LlmGatewayManager()
+  const clash = new ClashProxyManager({ log })
   pool.setPolicyGetter(() => getConfig().poolSelectionPolicy)
   pool.setLowQuotaCooldownGetter(() => getConfig().lowQuotaCooldown)
   pool.onChange = () => routingBus.notify()
@@ -148,6 +151,7 @@ function wirePoolAndAccountRuntime(opts: {
   setGeminiApiKeyReader(readGeminiApiKey)
   setGeminiKeyCredentialsReader((accountId) => geminiKeys.resolveCredentials(accountId, getConfig().geminiBaseUrl))
   setGatewayCredentialsReader((cfgArg, baseEnv) => gateway.resolveConfig(cfgArg ?? getConfig(), baseEnv))
+  setClashProxyUrlReader(() => clash.activeProxyUrl())
   for (const account of pool.getAccounts()) {
     if (account.dir && !account.systemHome) {
       const legacyFile = join(account.dir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
@@ -155,7 +159,7 @@ function wirePoolAndAccountRuntime(opts: {
       readAccountCredential(legacyFile, log)
     }
   }
-  const quota = new QuotaService(pool, () => getConfig().proxyUrl || detectSystemProxy() || '', version, {
+  const quota = new QuotaService(pool, () => clash.activeProxyUrl() || getConfig().proxyUrl || detectSystemProxy() || '', version, {
     ...buildCliQuotaDeps({
       bin, viaCli: () => getConfig().quotaViaCli, preemptAutoUpdate: () => getConfig().suppressAgyAutoUpdate,
       resolveVersion, poolDir: () => pool.dir, respectExternalSignIn: () => getConfig().respectExternalSignIn, log,
@@ -203,6 +207,17 @@ function wirePoolAndAccountRuntime(opts: {
   geminiKeys.onKeyChanged = (keyId) => { acpPool.evictAccount(geminiKeyAccountId(keyId), false); routingBus.notify() }
   geminiKeys.onKeyRemoved = (keyId) => { acpPool.evictAccount(geminiKeyAccountId(keyId), true); routingBus.notify() }
   gateway.onConfigChanged = () => { acpPool.evictAccount(LLM_GATEWAY_ACCOUNT_ID, false); routingBus.notify() }
+  let lastClashProxyUrl = clash.activeProxyUrl()
+  clash.onChange = () => {
+    const nextProxyUrl = clash.activeProxyUrl()
+    if (nextProxyUrl !== lastClashProxyUrl) {
+      lastClashProxyUrl = nextProxyUrl
+      void closeProxyAgents()
+      acpPool.evictOtherAccounts(LLM_GATEWAY_ACCOUNT_ID)
+    }
+    routingBus.notify()
+    notifyPicker()
+  }
   const poolAuth = new PoolAuthFlow(pool, quota, log, {
     onUpdate: () => { notifyPicker(); const activeId = pool.getActiveAccountId('google'); if (activeId) void catalog.forceRefreshAndNotify(activeId).catch(() => undefined) },
     onAccountReauthenticated: (id) => { acpPool.evictAccount(id) },
@@ -218,7 +233,7 @@ function wirePoolAndAccountRuntime(opts: {
     },
   })
   return {
-    store, routingBus, pool, geminiKeys, gateway, quota, catalog, sessionsSvc, appendRecordTo, appendPluginRecordTo,
+    store, routingBus, pool, geminiKeys, gateway, clash, quota, catalog, sessionsSvc, appendRecordTo, appendPluginRecordTo,
     appendAcpNotice, bridgeState, askBridgeState, ecosystem, acpPool, poolAuth, isArchived,
   }
 }
@@ -228,7 +243,7 @@ export function createHostServices(ctx: Context, entryConfig: Record<string, unk
     core.bridgeState.bridge?.noteToolsChanged()
   })
   const core = wirePoolAndAccountRuntime({ ctx, getConfig, bin, version, resolveVersion, log, notifyPicker })
-  const { store, routingBus, pool, geminiKeys, gateway, quota, catalog, sessionsSvc, appendRecordTo, appendPluginRecordTo, appendAcpNotice, bridgeState, askBridgeState, ecosystem, acpPool, poolAuth, isArchived } = core
+  const { store, routingBus, pool, geminiKeys, gateway, clash, quota, catalog, sessionsSvc, appendRecordTo, appendPluginRecordTo, appendAcpNotice, bridgeState, askBridgeState, ecosystem, acpPool, poolAuth, isArchived } = core
 
   let adapterRef: AgyAdapter | null = null
   const quotaRefresher = new AccountQuotaRefresher(
@@ -251,7 +266,7 @@ export function createHostServices(ctx: Context, entryConfig: Record<string, unk
     if (catalog.advertisedEfforts(model).length > 0) return
     effortStore.remember(model)
   }
-  const warmup = new WarmupService(pool, quota, () => getConfig().proxyUrl || detectSystemProxy() || '', version, getConfig, log, undefined, {
+  const warmup = new WarmupService(pool, quota, () => clash.activeProxyUrl() || getConfig().proxyUrl || detectSystemProxy() || '', version, getConfig, log, undefined, {
     bin, effortUnsupported: () => effortStore.read(), onEffortUnsupported: rememberEffortGuarded,
     isBusy: () => (adapterRef?.activeRunCount() ?? 0) > 0,
   })
@@ -304,7 +319,7 @@ export function createHostServices(ctx: Context, entryConfig: Record<string, unk
     try { writeFileAtomicSync(file, JSON.stringify(current, null, 2)); getConfig.invalidate() } catch (e) { log('failed to persist override: ' + String(e)) }
   }
   return {
-    getConfig, log, notifyPicker, bin, version, resolveVersion, status, store, pool, geminiKeys, gateway, routingBus,
+    getConfig, log, notifyPicker, bin, version, resolveVersion, status, store, pool, geminiKeys, gateway, clash, routingBus,
     quota, quotaRefresher, warmup, semaphore, catalog, auth, poolAuth, runs, adapter, acpPool, backgroundWakeup,
     ecosystem, imageService: aux.imageService, translation: aux.translation, translationWorkers: aux.translationWorkers,
     btw: aux.btw, setOverride, armForcedPlan: forcedPlan.arm, clearForcedPlan: forcedPlan.clear,

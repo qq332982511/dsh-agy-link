@@ -25,6 +25,18 @@ export interface GeminiKeyCredentials {
 let geminiApiKeyReader: (() => string) | null = null
 let geminiKeyCredentialsReader: ((accountId?: string) => GeminiKeyCredentials | null) | null = null
 let gatewayCredentialsReader: ((cfg?: PluginConfig, base?: NodeJS.ProcessEnv) => ResolvedGatewayConfig | null) | null = null
+let clashProxyUrlReader: (() => string | undefined) | null = null
+
+/** Register the active local Clash proxy URL reader (when enabled & running, overrides outbound proxy). */
+export function setClashProxyUrlReader(reader: (() => string | undefined) | null): void {
+  clashProxyUrlReader = reader
+}
+
+/** Return the active local Clash proxy URL when enabled and running, else undefined. */
+export function getActiveClashProxyUrl(): string | undefined {
+  const url = (clashProxyUrlReader?.() ?? '').trim()
+  return url !== '' ? url : undefined
+}
 
 /** Register the host secret-store reader for `authMode === 'gemini_api_key'`. */
 export function setGeminiApiKeyReader(reader: (() => string) | null): void {
@@ -77,8 +89,10 @@ export interface AccountEnvRef {
   proxyUrl?: string
 }
 
-/** Account proxy > global proxy > detected system proxy. */
+/** Active Clash proxy > account proxy > global proxy > detected system proxy. */
 export function pickProxy(accountProxy: string | undefined, globalProxy: string | undefined): string | undefined {
+  const clash = getActiveClashProxyUrl()
+  if (clash !== undefined) return clash
   const own = (accountProxy ?? '').trim()
   if (own !== '') return own
   const global = (globalProxy ?? '').trim()

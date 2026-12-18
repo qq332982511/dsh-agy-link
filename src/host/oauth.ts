@@ -22,6 +22,7 @@ import { writeFileAtomicSync } from '../common/atomic-write.ts'
 import { agyFetch, agyFetchDirect, formatFetchError } from './net.ts'
 import { detectSystemProxy } from './wincred.ts'
 import { agyUserAgent } from '../domain/quota/identity.ts'
+import { getActiveClashProxyUrl } from '../runtime/net/account-env.ts'
 import { AGY_ENDPOINTS, formatLocalIso, OAUTH_USERINFO_URL } from '../common/oauth-constants.ts'
 export { AGY_ENDPOINTS, formatLocalIso, OAUTH_USERINFO_URL }
 
@@ -189,7 +190,8 @@ async function postTokenForm(
     res = await agyFetch(OAUTH_TOKEN_URL, reqInit, proxyUrl, accountScope, OAUTH_TOKEN_TIMEOUT_MS)
   } catch (err) {
     // If an auto-detected OS/env proxy failed (e.g. stale proxy on a host with direct Google access), retry direct once.
-    const usedAutoProxy = !(proxyUrl?.trim()) && Boolean(detectSystemProxy()?.trim())
+    // Never bypass an explicitly enabled Clash proxy.
+    const usedAutoProxy = !getActiveClashProxyUrl() && !(proxyUrl?.trim()) && Boolean(detectSystemProxy()?.trim())
     if (usedAutoProxy) {
       try {
         res = await agyFetchDirect(OAUTH_TOKEN_URL, reqInit, OAUTH_TOKEN_TIMEOUT_MS)

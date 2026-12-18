@@ -3,6 +3,7 @@ import { runRoute, sendJsonWithEtag, type RawRes, type RouteRegistrar } from '..
 import { sanitizeCatalogEntries } from '../../../host/models.ts'
 import { mergeCatalogWithQuotaModels, quotaCatalogForAccount } from '../../../domain/models/quota-catalog.ts'
 import { GEMINI_KEY_ACCOUNT_ID, geminiKeyAccountId, LLM_GATEWAY_ACCOUNT_ID, type ManagedAccount } from '../../../common/pool-types.ts'
+import { defaultClashPublicView } from '../../../common/clash.ts'
 import { parseGatewayModelsList, resolveGatewayConfig } from '../../../common/gateway.ts'
 import { isGeminiApiKeyCompatibleModel } from '../../../common/routing-types.ts'
 import { maskHttpUrl, maskPoolProxyCredentials } from '../../../common/proxy-validate.ts'
@@ -166,6 +167,7 @@ function handleStatus(services: HostServices, req: unknown, res: unknown): void 
         const llmGateway = services.gateway
           ? services.gateway.getPublicView(cfg)
           : buildGatewayPublicView(defaultGatewayState(), resolveGatewayConfig(cfg), maskGatewayApiKey)
+        const clash = services.clash ? services.clash.getPublicView() : defaultClashPublicView()
         sendJsonWithEtag(req, res as RawRes, 200, {
           plugin: 'dsh-agy-link',
           bin: bin(),
@@ -190,6 +192,7 @@ function handleStatus(services: HostServices, req: unknown, res: unknown): void 
           },
           geminiKeyPool,
           llmGateway,
+          clash,
           permissionMode: cfg.permissionMode,
           sandbox: cfg.sandbox,
           agent: cfg.agent,

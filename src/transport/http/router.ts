@@ -9,6 +9,7 @@ import { register as registerSessionView } from './routes/session-view.ts'
 import { register as registerPool } from './routes/pool.ts'
 import { register as registerPoolExtras } from './routes/pool-extras.ts'
 import { register as registerAuth } from './routes/auth.ts'
+import { register as registerClash } from './routes/clash-route.ts'
 import { register as registerConfig } from './routes/config.ts'
 import { register as registerTranslate } from './routes/translate.ts'
 import { register as registerMedia } from './routes/media.ts'
@@ -68,6 +69,7 @@ export function registerRoutes(webServer: WebServerLike, services: HostServices)
   registerPool(reg, services)
   registerPoolExtras(reg, services)
   registerAuth(reg, services)
+  registerClash(reg, services)
   registerConfig(reg, services)
   registerTranslate(reg, services)
   registerMedia(reg, services)

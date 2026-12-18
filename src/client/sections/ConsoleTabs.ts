@@ -27,6 +27,7 @@ import type { ToastType } from '../ui/Toast.ts';
 import { AccountsPanel, type AccountsPanelHandlers } from './AccountsPanel.ts';
 import { renderBtwRow } from './BtwSettingsRows.ts';
 import { renderPoolWideCatalogRow } from './CatalogRows.ts';
+import { ClashProxyCard, renderClashQuickBanner } from './ClashProxyCard.ts';
 import { ConversationsStorageRow } from './ConversationsStorageRow.ts';
 import { EcosystemPanel } from './EcosystemPanel.ts';
 import { renderImageRow } from './ImageSettingsRows.ts';
@@ -229,6 +230,7 @@ function renderAccountsTab(p: ConsoleTabsProps): unknown {
 
 	return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
 		renderAccountsToolbar(p),
+		renderClashQuickBanner({ t, clash: status.clash, onManage: () => p.onSelectTab('runtime') }),
 		p.addAccountSection,
 		h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 2px', gap: '8px', flexWrap: 'wrap' } },
 			h('span', { style: { fontWeight: 700, fontSize: '12.5px', color: 'var(--agy-text-primary)' } },
@@ -403,6 +405,9 @@ function renderFeaturesTab(p: ConsoleTabsProps, visibleCatalog: ReadonlyArray<Ca
 function renderRuntimeTab(p: ConsoleTabsProps): unknown {
 	const { t, status, loadingAction, setCfg, showToast } = p;
 	return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+		sectionCard('clash-proxy', t('section.clashProxy'), [
+			h(ClashProxyCard, { t, clash: status.clash, showToast }),
+		]),
 		sectionCard('execution', t('section.execution'), [
 			h(RuntimeControlsSection, {
 				t, status, loadingAction, setCfg,

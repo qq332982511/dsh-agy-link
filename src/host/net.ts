@@ -11,6 +11,7 @@
 // so two Google accounts sharing one proxy never multiplex Bearer tokens over
 // the same upstream TCP socket / TLS session.
 import { Agent, EnvHttpProxyAgent, ProxyAgent, fetch as undiciFetch } from 'undici'
+import { getActiveClashProxyUrl } from '../runtime/net/account-env.ts'
 import { detectSystemProxy } from './wincred.ts'
 
 let defaultEnvAgent: EnvHttpProxyAgent | null = null
@@ -53,12 +54,16 @@ export function formatFetchError(err: unknown): string {
 
 export function dispatcherKeyFor(proxyUrl?: string, accountScope?: string): string {
   const scope = accountScope && accountScope.trim() !== '' ? accountScope.trim() : 'global'
-  const effective = normalizeProxyUrl((proxyUrl ?? '').trim() || (detectSystemProxy() ?? '').trim()) || 'env'
+  const effective = normalizeProxyUrl(
+    (getActiveClashProxyUrl() ?? '').trim() || (proxyUrl ?? '').trim() || (detectSystemProxy() ?? '').trim(),
+  ) || 'env'
   return `${scope}@@${effective}`
 }
 
 export function agentForScope(proxyUrl?: string, accountScope?: string): EnvHttpProxyAgent | ProxyAgent {
-  const effective = normalizeProxyUrl((proxyUrl ?? '').trim() || (detectSystemProxy() ?? '').trim())
+  const effective = normalizeProxyUrl(
+    (getActiveClashProxyUrl() ?? '').trim() || (proxyUrl ?? '').trim() || (detectSystemProxy() ?? '').trim(),
+  )
   if (effective) {
     const parsed = new URL(effective)
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'socks5:') {

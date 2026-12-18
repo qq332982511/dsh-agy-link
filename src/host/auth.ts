@@ -6,6 +6,8 @@
 import { stripGatewayEnv } from '../common/gateway.ts'
 import { extractAuthUrl, looksLikeAuthFailure } from '../common/types.ts'
 import { consoleOutputEncoding, makeLineDecoder } from '../runtime/agy/console.ts'
+import { ensureLoopbackNoProxy } from '../runtime/agy/env.ts'
+import { getActiveClashProxyUrl } from '../runtime/net/account-env.ts'
 import { openBrowser } from './oauth.ts'
 import { ensureIsolatedKeychain, isolatedHomeEnv, probeProcess, proxyEnvFor, startAgyProcess, type RunningProcess } from './runner.ts'
 import { detectSystemProxy } from './wincred.ts'
@@ -73,9 +75,14 @@ export class AuthHelper {
       let value: boolean | null = null
       try {
         const env = stripGatewayEnv(
-          homeDir ? { ...process.env, HOME: homeDir } : { ...process.env },
+          {
+            ...process.env,
+            ...(homeDir ? { HOME: homeDir } : {}),
+            ...proxyEnvFor(getActiveClashProxyUrl() || detectSystemProxy()),
+          },
           { gatewayUrl: this.gatewayUrl() },
         )
+        if (getActiveClashProxyUrl() || detectSystemProxy()) ensureLoopbackNoProxy(env)
         const out = await probeProcess(bin, ['models'], 15_000, undefined, env, this.preemptAutoUpdate())
         const tail = out.stderrTail + '\n' + out.stdout.slice(0, 2000)
         if (out.code === 0 && !looksLikeAuthFailure(out.stdout)) value = true
@@ -110,11 +117,13 @@ export class AuthHelper {
     this.cancel();
     this.capturedUrl = null;
     if (homeDir) ensureIsolatedKeychain(homeDir)
+    const effectiveProxy = getActiveClashProxyUrl() || proxyUrl || detectSystemProxy()
     const env = stripGatewayEnv({
       ...process.env,
       ...(homeDir ? isolatedHomeEnv(homeDir) : {}),
-      ...proxyEnvFor(proxyUrl || detectSystemProxy()),
+      ...proxyEnvFor(effectiveProxy),
     }, { gatewayUrl: this.gatewayUrl() })
+    if (effectiveProxy) ensureLoopbackNoProxy(env)
     const proc = startAgyProcess({
       bin,
       args: ['-p', 'ping', '--output-format', 'stream-json', '--print-timeout', '4m'],
